@@ -1,0 +1,131 @@
+# local-ci
+
+`local-ci` is a pure-Rust local CI coordinator, unprivileged `bubblewrap` worker runner, and offline Git mirror manager. It splits build execution from receipt signing, keeps Rust and `pnpm` build caches warm across isolated jobs, seals deployment artifacts without rebuilding on deploy, and verifies its state machine against a TLA+ specification checked by `everystate`.
+
+## Architecture
+
+The runtime separates trust boundaries across a root coordinator, unprivileged per-job workers, and immutable signed receipts.
+
+- **Root coordinator (`src/engine.rs`, `src/ipc.rs`).** Listens on a Unix domain socket (`/run/local-ci.sock`), authenticates peers with `SO_PEERCRED`, serializes active jobs to at most one running job per repository, maintains a contiguous `prior_sha` to `sha` landing journal on `refs/heads/main`, and reconciles interrupted jobs on restart.
+- **Unprivileged `bubblewrap` worker (`src/runner.rs`).** Runs under a dedicated unprivileged account (`local-ci` by default) and launches repository build steps inside `bwrap` with `--unshare-user`, `--unshare-pid`, and `--die-with-parent`. Every job mounts to canonical paths (`/tmp/ci/src`, `/tmp/ci/out`, `/tmp/ci/target`) so Cargo, `sccache`, and test caches stay invariant across job IDs and host target keys.
+- **Zero-copy read-only dependency stores (`src/runner.rs`).** Validates offline `cargo/registry/{index,cache}` and versioned `pnpm` stores against symlinks and non-regular files, then mounts them with `--ro-bind`. Unpacked `cargo/registry/src` persists inside the leased target directory while `--tmpfs` hides peer repository targets and the compute broker directory.
+- **Ed25519 build receipts (`src/receipt.rs`).** Only the root coordinator holds the `0600` Ed25519 signing key (`ring`). Every finished job writes an immutable receipt via `persist_noclobber` that pins `(repo, scope, git_ref, sha, tree, prior_sha, run_id, attempt, policy_sha256, verdict, rust_sha256, web_sha256)`.
+- **Fail-closed deploy classification and artifact carry-forward (`src/runner.rs`, `src/engine.rs`).** When `prior_sha` has a root-signed sealed `passed` receipt under the same `policy_sha256`, `local-ci` omits `LOCAL_CI_FULL_GATE=1` and classifies the diff from the sealed tip as `nothing`, `web`, or `restart`. Any path outside configured `noop_prefixes`, `noop_suffixes`, or `web_prefixes` defaults to `restart`. Unchanged root-owned sealed artifacts carry forward monotonically without rebuilding.
+- **Receipt-gated publishing (`src/deploy.rs`).** Verifies a passing receipt for the exact scope and commit before invoking a repository's configured publish command against root-owned sealed outputs. A `review` receipt authorizes `--preview` only and never authorizes `--production`.
+- **Lease-safe target garbage collection (`src/gc.rs`).** Keys target directories strictly on `(scope, Cargo.lock)` and protects active targets with exclusive `flock` leases so pruning skips leased directories even when disk usage exceeds `max_bytes`.
+- **Offline Git mirrors and bundles (`src/vcs.rs`).** Runs `/usr/bin/git` with cleared environment variables, `core.hooksPath=/dev/null`, and `GIT_ALLOW_PROTOCOL=file` to maintain local bare mirrors, check remote divergence offline, export verified Git bundles, restore clean bare repositories, and enforce fast-forward remote pushes.
+- **Session hooks and escalation (`src/hooks.rs`, `src/push.rs`, `src/lifecycle.rs`).** Detects `git push` and `gh pr merge` commands, tracks pending revisions per session, blocks premature stops until local CI passes, and routes failures to a configurable `--handler` or `LOCAL_CI_ESCALATE_CMD` executable with per-run deduplication.
+
+## Configuration
+
+Repositories and policies live in a TOML registry (`~/.config/local-ci/repos.toml` for the CLI, `/etc/local-ci/repos.toml` for the root daemon). Changing any field in a repository's configuration changes its `policy_sha256` and invalidates prior-policy smart-gate reuse.
+
+```toml
+source_root = "/srv/code"
+owner_user = "ci-owner"
+builder_user = "local-ci"
+broker_socket = "/run/local-ci-broker/broker.sock"
+
+[repos.app]
+path = "/srv/code/app"
+github = "acme/app"
+pnpm = true
+incremental = true
+threads = 8
+memory_mib = 12288
+max_bytes = 21474836480
+steps = [
+	["pnpm", "--dir", "web", "install", "--frozen-lockfile", "--offline"],
+	["cargo", "test", "--workspace", "--locked"],
+]
+review_steps = [
+	["cargo", "test", "--workspace", "--locked"],
+]
+
+[repos.app.artifacts]
+binary = "app"
+web_archive = "web.tar"
+binary_build = ["cargo", "build", "--locked", "--release", "--bin", "app"]
+binary_output = "release/app"
+version_prefix = "app"
+web_build = ["npm", "--prefix", "web", "run", "build"]
+web_dist = "web/dist"
+deploy_state = "/var/lib/local-ci/deploy/current.json"
+
+[repos.app.artifacts.rules]
+noop_prefixes = ["docs/", "scripts/checks/", "verification/"]
+noop_suffixes = [".md"]
+web_prefixes = ["web/"]
+```
+
+You can override paths and pluggable hooks with environment variables:
+
+- `LOCAL_CI_SOURCE_ROOT` sets the allowed parent directory for registered checkouts.
+- `LOCAL_CI_OWNER_USER` and `LOCAL_CI_BUILDER_USER` select the socket client and unprivileged worker accounts.
+- `LOCAL_CI_BROKER_SOCKET` points the worker to an optional compute broker Unix socket.
+- `LOCAL_CI_ESCALATE_CMD` sets the default executable invoked by `local-ci escalate`.
+- `LOCAL_CI_POST_GREEN_HOOK` runs an optional hook when `local-ci watch` observes a passing landed build on `refs/heads/main`.
+- `LOCAL_CI_POST_MERGE_GC_UNIT` and `LOCAL_CI_SKIP_POST_MERGE_GC` configure or disable the non-blocking post-merge systemd user GC trigger.
+
+## Formal verification
+
+`verification/local-ci/LocalCi.tla` (466 lines) models the coordinator lifecycle and sandbox cache boundary using a tagged-sum state machine. `everystate` 0.4.1 exhaustively checks all 11 safety invariants with deadlock checking enabled (`6,053` generated states, `2,011` distinct states) and verifies that all 17 embedded `Broken = "V-NNx"` mutations fail on their exact target invariant.
+
+| Property | Invariant enforced | Broken variants caught |
+|---|---|---|
+| `V-01` | At most one job per repository is `running` at a time. | `V-01a` |
+| `V-02` | Landed `main` revisions form a contiguous `prior_sha` to `sha` chain with no gaps. | `V-02a` |
+| `V-03` | Coordinator crash and restart reconciles interrupted `running` jobs and reclaims target leases. | `V-03a` |
+| `V-04` | Only root signs immutable receipts, and only exact root-signed sealed `landed` evidence authorizes promotion. | `V-04a`, `V-04b` |
+| `V-05` | Target GC never deletes a target directory while a job holds its exclusive `flock` lease. | `V-05a` |
+| `V-06` | Canonical sandbox paths (`/tmp/ci/{src,out,target}`) and build env never leak `job_id` or host target keys. | `V-06a`, `V-06b`, `V-06c` |
+| `V-07` | Immutable dependency stores reject symlinks and credentials, mount `--ro-bind` with zero bulk copy, and stay untouched. | `V-07a`, `V-07b`, `V-07c` |
+| `V-08` | Unpacked `cargo/registry/src` persists in the leased target while `--tmpfs` hides peer repository targets. | `V-08a`, `V-08b` |
+| `V-09` | Target directory keys depend only on `(scope, Cargo.lock)`, never on `policy_sha256` or commit SHA. | `V-09a` |
+| `V-10` | Smart diff-routed landed checks run only when `prior_sha` holds a same-policy root-signed sealed `passed` receipt. | `V-10a` |
+| `V-11` | Carrying forward sealed deploy artifacts requires a valid prior same-policy sealed pass and monotonic deploy classification. | `V-11a` |
+
+## Quickstart
+
+Build and run the full test suite (60 library tests and 2 CLI integration tests):
+
+```sh
+cargo fmt --check
+cargo test --locked
+```
+
+Run the TLA+ model checker and all 17 broken-variant mutations (requires `everystate` 0.4.1 and `jq`):
+
+```sh
+verification/local-ci/verify.sh --check-broken
+```
+
+Include the four bound Rust property and `bubblewrap` integration tests alongside the TLA+ check:
+
+```sh
+verification/local-ci/verify.sh --check-broken --audit-verifiers
+```
+
+Inspect CLI subcommands:
+
+```sh
+cargo run -- --help
+```
+
+## Repository layout
+
+- `src/engine.rs` implements the coordinator ledger, landing journal, scheduling, reconciliation, and receipt lookup.
+- `src/runner.rs` implements `bubblewrap` sandbox planning, canonical environment generation, source mtime preservation, and artifact sealing.
+- `src/receipt.rs` implements Ed25519 receipt signing and verification.
+- `src/gc.rs` implements `flock`-leased target caching and disk budget pruning.
+- `src/ipc.rs` implements the Unix socket protocol and `SO_PEERCRED` authentication.
+- `src/vcs.rs` implements sanitized offline bare mirrors, bundle export and restore, divergence checks, and fast-forward pushes.
+- `src/deploy.rs` implements receipt-gated sealed directory publishing.
+- `src/observe.rs` implements strict run observation and batch manifest verification.
+- `src/hooks.rs`, `src/push.rs`, and `src/lifecycle.rs` implement session hooks, shell push parsing, failure escalation, and post-green lifecycle triggers.
+- `src/config.rs` defines the TOML registry schema, path validation, and atomic file helpers.
+- `verification/local-ci/` holds `LocalCi.tla`, `LocalCi.cfg`, and `verify.sh`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,481 @@
+mod config;
+mod deploy;
+mod engine;
+mod gc;
+mod hooks;
+mod ipc;
+mod lifecycle;
+mod observe;
+mod push;
+mod receipt;
+mod runner;
+mod vcs;
+
+use anyhow::{ensure, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use config::{atomic, default_source_root, home, Registry, Repo, MAIN};
+use engine::{Selector, State};
+use ipc::{Client, Message};
+use receipt::Scope;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(version, about = "Run and inspect isolated local CI")]
+struct Cli {
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    Run {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        retry: bool,
+        #[arg(long)]
+        no_wait: bool,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    Watch {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        wait: Wait,
+    },
+    Status(Target),
+    Observe(observe::Observe),
+    Escalate(hooks::Escalate),
+    HookPostTool,
+    HookStop {
+        #[arg(long, default_value_t = 3)]
+        max_blocks: u32,
+        #[arg(long, default_value = "60", value_parser = duration)]
+        appear_window: Duration,
+    },
+    Daemon,
+    Worker {
+        job_id: u64,
+    },
+    #[command(hide = true)]
+    WorkerSteps {
+        job_id: u64,
+        jobs: u64,
+        request_digest: String,
+    },
+    Vcs(vcs::Vcs),
+    Deploy(deploy::Deploy),
+    Gc {
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        all: bool,
+    },
+    Doctor(Doctor),
+    EnsureRunner(Doctor),
+    RegisterRepo(Register),
+}
+
+#[derive(Args)]
+struct Doctor {
+    #[arg(long, default_value = ".")]
+    repo: String,
+    #[arg(long)]
+    all: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct Register {
+    #[arg(long)]
+    repo: String,
+    #[arg(long)]
+    path: Option<PathBuf>,
+    #[arg(long)]
+    github: Option<String>,
+    #[arg(long)]
+    max_bytes: Option<u64>,
+    #[arg(long)]
+    source_root: Option<PathBuf>,
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(last = true)]
+    check: Vec<String>,
+}
+
+#[derive(Args)]
+struct Target {
+    #[arg(long, default_value = ".")]
+    repo: String,
+    #[arg(long)]
+    sha: Option<String>,
+    #[arg(long = "ref")]
+    git_ref: Option<String>,
+    #[arg(long)]
+    prior_sha: Option<String>,
+    #[arg(long, value_enum)]
+    scope: Option<Scope>,
+}
+
+fn duration(s: &str) -> Result<Duration, String> {
+    let n = s.parse::<f64>().map_err(|e| e.to_string())?;
+    Duration::try_from_secs_f64(n).map_err(|e| e.to_string())
+}
+
+#[derive(Args)]
+struct Wait {
+    #[arg(long, default_value = "600", value_parser = duration)]
+    timeout: Duration,
+    #[arg(long, default_value = "30", value_parser = duration)]
+    appear_timeout: Duration,
+    #[arg(long, default_value = "4", value_parser = duration)]
+    poll_interval: Duration,
+}
+
+impl Target {
+    fn resolve<'a>(&self, cfg: &'a Registry) -> Result<(Selector, &'a Repo)> {
+        let (name, repo) = cfg.resolve(&self.repo)?;
+        let path = if self.repo == name {
+            repo.path.as_path()
+        } else {
+            Path::new(&self.repo)
+        };
+        let git_ref = match &self.git_ref {
+            Some(reference) => reference.clone(),
+            None if self.scope == Some(Scope::Landed)
+                || (self.repo == name && self.scope != Some(Scope::Review)) =>
+            {
+                MAIN.to_owned()
+            }
+            None => vcs::head_ref(path)?,
+        };
+        vcs::check_ref(&git_ref)?;
+        let sha = match &self.sha {
+            Some(sha) => {
+                ensure!(
+                    receipt::lower_hex(sha, 40),
+                    "expected a lowercase full commit SHA"
+                );
+                sha.clone()
+            }
+            None => vcs::rev(path, &git_ref)?,
+        };
+        let scope = self.scope.unwrap_or(if git_ref == MAIN {
+            Scope::Landed
+        } else {
+            Scope::Review
+        });
+        ensure!(
+            scope != Scope::Landed || git_ref == MAIN,
+            "landed CI requires refs/heads/main"
+        );
+        if let Some(prior) = &self.prior_sha {
+            ensure!(receipt::lower_hex(prior, 40), "expected a full prior SHA");
+        }
+        Ok((
+            Selector {
+                repo: name.into(),
+                scope,
+                git_ref,
+                sha: Some(sha),
+                prior_sha: self.prior_sha.clone(),
+            },
+            repo,
+        ))
+    }
+}
+
+fn watch(client: &Client, q: Selector, wait: Option<&Wait>, sync: bool) -> Result<(Value, bool)> {
+    let started = Instant::now();
+    loop {
+        let proof = client.lookup(&q)?;
+        let state = proof.as_ref().map(|p| p.job.state);
+        if let Some(w) = wait {
+            ensure!(!w.poll_interval.is_zero(), "poll interval must be positive");
+            let mut limit = w.timeout;
+            if state.is_none() {
+                limit = limit.min(w.appear_timeout);
+            }
+            if state.is_none_or(State::active) && started.elapsed() < limit {
+                std::thread::sleep(w.poll_interval.min(limit.saturating_sub(started.elapsed())));
+                continue;
+            }
+        }
+        let ok = state == Some(State::Passed);
+        let mut value = if let Some(p) = proof {
+            json!({
+                "ok": ok,
+                "target": q,
+                "state": p.job.state,
+                "reason": p.job.reason,
+                "run_id": p.job.identity.run_id,
+                "attempt": p.job.identity.attempt,
+                "job_id": p.job.job_id,
+                "runs": [p.job],
+                "receipt": p.receipt,
+                "unit": runner::unit(p.job.job_id)
+            })
+        } else {
+            json!({
+                "ok": false,
+                "target": q,
+                "state": "no_runs",
+                "reason": "No matching CI evidence",
+                "runs": []
+            })
+        };
+        if ok && sync {
+            if let Some(msg) =
+                lifecycle::post_green_lifecycle_sync(std::slice::from_ref(&q), "default")
+            {
+                value["lifecycle_reminder"] = json!(msg);
+            }
+            if lifecycle::trigger_post_merge_scratch_gc(&q) {
+                value["scratch_gc_triggered"] = json!(true);
+            }
+        }
+        return Ok((value, ok));
+    }
+}
+
+fn register(path: &Path, opts: Register) -> Result<Value> {
+    let source_root = match opts.source_root.clone() {
+        Some(root) => root,
+        None => default_source_root()?,
+    };
+    register_in(path, opts, &source_root)
+}
+
+fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value> {
+    let raw = opts.path.unwrap_or_else(|| PathBuf::from(&opts.repo));
+    let root = raw.canonicalize()?;
+    let name = if opts.repo == raw.to_string_lossy() {
+        root.file_name()
+            .and_then(|n| n.to_str())
+            .context("repository name")?
+            .to_owned()
+    } else {
+        opts.repo
+    };
+    config::slug(&name)?;
+    let parent = path.parent().context("configuration parent")?;
+    let _guard = if opts.dry_run {
+        None
+    } else {
+        fs::create_dir_all(parent)?;
+        let dir = fs::File::open(parent)?;
+        dir.lock()?;
+        Some(dir)
+    };
+    let mut cfg = if path.try_exists()? {
+        Registry::read(path)?
+    } else {
+        Registry::default()
+    };
+    let repo = Repo {
+        path: root,
+        github: opts.github,
+        max_bytes: opts.max_bytes,
+        check: opts.check,
+        review: vec![],
+        steps: vec![],
+        review_steps: vec![],
+        workflow: None,
+        pnpm: false,
+        incremental: false,
+        threads: None,
+        memory_mib: None,
+        env: BTreeMap::new(),
+        artifacts: None,
+        publish: None,
+    };
+    if let Some(existing) = cfg.repos.get(&name) {
+        ensure!(
+            existing.path == repo.path,
+            "repository name already registered at a different path"
+        );
+    } else {
+        ensure!(
+            !cfg.repos.values().any(|entry| entry.path == repo.path),
+            "checkout already registered"
+        );
+        cfg.repos.insert(name.clone(), repo);
+    }
+    cfg.validate()?;
+    cfg.check_sources(source_root)?;
+    vcs::rev(&cfg.repo(&name)?.path, MAIN)?;
+    let bytes = toml::to_string_pretty(&cfg)?;
+    if !opts.dry_run {
+        atomic(path, bytes.as_bytes(), 0o600)?;
+    }
+    Ok(json!({
+        "repo": name,
+        "path": path,
+        "config": cfg,
+        "dry_run": opts.dry_run,
+        "root_install_required": true
+    }))
+}
+
+fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
+    match cli.action {
+        Action::Daemon => {
+            ipc::daemon()?;
+            return Ok((Value::Null, true));
+        }
+        Action::WorkerSteps {
+            job_id,
+            jobs,
+            ref request_digest,
+        } => {
+            runner::worker_steps(job_id, jobs, request_digest)?;
+            return Ok((Value::Null, true));
+        }
+        Action::Worker { job_id } => {
+            runner::worker(job_id)?;
+            return Ok((Value::Null, true));
+        }
+        _ => {}
+    }
+    let config = match cli.config {
+        Some(p) => p,
+        None => home()?.join(".config/local-ci/repos.toml"),
+    };
+    let dir = match cli.state_dir {
+        Some(p) => p,
+        None => home()?.join(".local/state/local-ci"),
+    };
+    match cli.action {
+        Action::HookPostTool => {
+            let input = serde_json::from_reader(std::io::stdin().lock())?;
+            return Ok((hooks::post(&input, &dir, &config, client)?, true));
+        }
+        Action::HookStop {
+            max_blocks,
+            appear_window,
+        } => {
+            let input = serde_json::from_reader(std::io::stdin().lock())?;
+            return Ok((
+                hooks::stop(&input, &dir, client, max_blocks, appear_window)?,
+                true,
+            ));
+        }
+        Action::RegisterRepo(opts) => return Ok((register(&config, opts)?, true)),
+        _ => {}
+    }
+    let cfg = Registry::read(&config)?;
+    let names = |repo: &str, all: bool| -> Result<Vec<String>> {
+        if all {
+            ensure!(!cfg.repos.is_empty(), "empty registry");
+            Ok(cfg.repos.keys().cloned().collect())
+        } else {
+            Ok(vec![cfg.resolve(repo)?.0.into()])
+        }
+    };
+    let response = match cli.action {
+        Action::Daemon
+        | Action::Worker { .. }
+        | Action::WorkerSteps { .. }
+        | Action::HookPostTool
+        | Action::HookStop { .. }
+        | Action::RegisterRepo(_) => unreachable!(),
+        Action::Run {
+            target,
+            retry,
+            no_wait,
+            wait,
+        } => {
+            let (query, _) = target.resolve(&cfg)?;
+            let job = client.run(query.clone(), retry)?;
+            if !no_wait {
+                return watch(client, query, Some(&wait), false);
+            }
+            let accepted = job.state.active() || job.state == State::Passed;
+            return Ok((json!({"accepted": accepted, "job": job}), accepted));
+        }
+        Action::Watch { target, wait } => {
+            let (query, _) = target.resolve(&cfg)?;
+            client.admit_main(&query)?;
+            return watch(client, query, Some(&wait), true);
+        }
+        Action::Status(target) => return watch(client, target.resolve(&cfg)?.0, None, false),
+        Action::Observe(opts) => {
+            let (query, repo) = opts.target.resolve(&cfg)?;
+            return Ok(observe::run(&opts, client, repo, &query));
+        }
+        Action::Escalate(opts) => {
+            let (q, repo) = opts.target.resolve(&cfg)?;
+            let proof = client.lookup(&q)?.context("no run to escalate")?;
+            hooks::escalate(&opts, &dir, &repo.path, &proof.job)?
+        }
+        Action::Deploy(opts) => {
+            let (q, repo) = opts.target.resolve(&cfg)?;
+            deploy::run(client, repo, &q, &opts)?
+        }
+        Action::Vcs(opts) => {
+            let (name, repo) = cfg.resolve(&opts.repo)?;
+            let out = vcs::run(client, &opts, name, repo)?;
+            let success = !matches!(out["state"].as_str(), Some("behind" | "diverged"));
+            return Ok((out, success));
+        }
+        Action::Gc { repo, dry_run, all } => {
+            let mut out = serde_json::Map::new();
+            for repo in names(&repo, all)? {
+                out.insert(repo.clone(), client.call(Message::Gc { repo, dry_run })?);
+            }
+            Value::Object(out)
+        }
+        Action::Doctor(opts) | Action::EnsureRunner(opts) => {
+            let mut out = serde_json::Map::new();
+            for repo in names(&opts.repo, opts.all)? {
+                out.insert(repo.clone(), client.call(Message::Doctor { repo })?);
+            }
+            Value::Object(out)
+        }
+    };
+    Ok((response, true))
+}
+
+pub fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json = cli.json || matches!(cli.action, Action::HookPostTool | Action::HookStop { .. });
+    match execute(cli, &Client::system()) {
+        Ok((val, success)) => {
+            if !val.is_null() {
+                if json {
+                    println!("{val}");
+                } else {
+                    println!("{val:#}");
+                }
+            }
+            if success {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            if json {
+                println!("{}", json!({"error": format!("{e:#}")}));
+            } else {
+                eprintln!("local-ci: {e:#}");
+            }
+            ExitCode::from(2)
+        }
+    }
+}

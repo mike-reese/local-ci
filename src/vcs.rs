@@ -1,0 +1,349 @@
+use crate::config::{Repo, MAIN};
+use crate::receipt::lower_hex;
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn git_command(path: &Path) -> Command {
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "-C",
+        ])
+        .arg(path);
+    cmd
+}
+
+pub fn checked(cmd: &mut Command) -> Result<String> {
+    let out = cmd
+        .output()
+        .with_context(|| format!("starting {:?}", cmd.get_program()))?;
+    ensure!(
+        out.status.success(),
+        "{:?} exited {}. {}",
+        cmd.get_program(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8(out.stdout)?.trim_end().to_owned())
+}
+
+pub fn git(path: &Path, args: &[&str]) -> Result<String> {
+    checked(git_command(path).args(args))
+}
+
+pub fn git_bytes(path: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut cmd = git_command(path);
+    cmd.args(args);
+    let out = cmd
+        .output()
+        .with_context(|| format!("starting {:?}", cmd.get_program()))?;
+    ensure!(
+        out.status.success(),
+        "{:?} exited {}. {}",
+        cmd.get_program(),
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(out.stdout)
+}
+
+pub fn rev(path: &Path, reference: &str) -> Result<String> {
+    let sha = git(
+        path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{reference}^{{commit}}"),
+        ],
+    )?;
+    ensure!(lower_hex(&sha, 40), "expected a SHA-1 Git repository");
+    Ok(sha)
+}
+
+pub fn head_ref(path: &Path) -> Result<String> {
+    git(path, &["symbolic-ref", "HEAD"])
+}
+
+pub fn check_ref(reference: &str) -> Result<()> {
+    ensure!(
+        reference.starts_with("refs/heads/"),
+        "expected a full head ref"
+    );
+    git(Path::new("/"), &["check-ref-format", reference])?;
+    Ok(())
+}
+
+pub fn mirror_path(data: &Path, repo: &str) -> PathBuf {
+    data.join("mirrors").join(format!("{repo}.git"))
+}
+
+pub fn source_tip(repo: &Repo, reference: &str, owner: Option<u32>) -> Result<String> {
+    use std::os::unix::process::CommandExt;
+    let mut c = git_command(&repo.path);
+    if let Some(uid) = owner {
+        c.gid(uid).uid(uid);
+    }
+    let sha = checked(c.args(["rev-parse", "--verify", "--end-of-options", reference]))?;
+    ensure!(lower_hex(&sha, 40), "invalid source commit");
+    Ok(sha)
+}
+
+pub fn mirror(path: &Path, source: &Repo, owner: Option<u32>) -> Result<String> {
+    let parent = path.parent().context("mirror directory")?;
+    fs::create_dir_all(parent)?;
+    if !path.try_exists()? {
+        let tmp = tempfile::tempdir_in(parent)?;
+        git(tmp.path(), &["init", "--bare", "--initial-branch=main"])?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
+        fs::rename(tmp.path(), path)?;
+    }
+    ensure!(
+        path.symlink_metadata()?.is_dir()
+            && git(path, &["rev-parse", "--is-bare-repository"])? == "true",
+        "expected a bare mirror"
+    );
+    let mut fetch = git_command(path);
+    fetch.args([
+        "-c",
+        "fetch.fsckObjects=true",
+        "fetch",
+        "--atomic",
+        "--no-auto-maintenance",
+        "--no-tags",
+        "--prune",
+    ]);
+    if let Some(uid) = owner {
+        fetch.arg(format!("--upload-pack=/usr/bin/setpriv --reuid={uid} --regid={uid} --clear-groups /usr/bin/git-upload-pack"));
+    }
+    let url = format!(
+        "file://{}",
+        source.path.to_str().context("non-UTF8 repository")?
+    );
+    checked(fetch.args([
+        "--",
+        &url,
+        "+refs/heads/*:refs/incoming/heads/*",
+        "+refs/tags/*:refs/incoming/tags/*",
+    ]))?;
+    let main = rev(path, "refs/incoming/heads/main")?;
+    ensure!(
+        main == source_tip(source, MAIN, owner)?,
+        "source changed during sync"
+    );
+    let refs = git(
+        path,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/incoming/",
+            "refs/heads/",
+            "refs/tags/",
+        ],
+    )?;
+    let mut changes = String::new();
+    let mut live = std::collections::BTreeMap::new();
+    let mut incoming = std::collections::BTreeMap::new();
+    for line in refs.lines() {
+        let (name, sha) = line.split_once(' ').context("invalid Git ref")?;
+        if let Some(rest) = name.strip_prefix("refs/incoming/") {
+            incoming.insert(format!("refs/{rest}"), sha);
+        } else {
+            live.insert(name.to_owned(), sha);
+        }
+    }
+    if let Some(old) = live.get(MAIN) {
+        git(path, &["merge-base", "--is-ancestor", old, &main])
+            .context("divergent main, mirror preserved")?;
+    }
+    for (name, sha) in &incoming {
+        if live.get(name) != Some(sha) {
+            changes.push_str(&format!("update {name} {sha}\n"));
+        }
+    }
+    for (name, sha) in live {
+        if !incoming.contains_key(&name) {
+            changes.push_str(&format!("delete {name} {sha}\n"));
+        }
+    }
+    if !changes.is_empty() {
+        let mut child = git_command(path)
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(changes.as_bytes())?;
+        ensure!(child.wait()?.success(), "mirror ref transaction failed");
+    }
+    Ok(main)
+}
+
+pub fn checkout(mirror: &Path, src: &Path, sha: &str) -> Result<()> {
+    checked(
+        git_command(Path::new("/"))
+            .args(["clone", "--no-local", "--no-checkout", "--"])
+            .arg(mirror)
+            .arg(src),
+    )?;
+    git(src, &["checkout", "--detach", sha])?;
+    ensure!(
+        rev(src, "HEAD")? == sha && git(src, &["status", "--porcelain", "--ignored"])?.is_empty(),
+        "checkout is not clean"
+    );
+    Ok(())
+}
+
+pub fn verify(mirror: &Path) -> Result<String> {
+    git(mirror, &["fsck", "--full", "--strict"])?;
+    rev(mirror, MAIN)
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub enum Action {
+    Mirror,
+    Verify,
+    Bundle,
+    Restore,
+    Divergence,
+    PushRemote,
+}
+
+#[derive(clap::Args)]
+pub struct Vcs {
+    #[arg(value_enum)]
+    pub action: Action,
+    #[arg(long, default_value = ".")]
+    pub repo: String,
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+    #[arg(long)]
+    pub bundle: Option<PathBuf>,
+    #[arg(long, default_value = "origin")]
+    pub remote: String,
+    #[arg(long)]
+    pub online: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+pub fn bundle(mirror: &Path, path: &Path) -> Result<()> {
+    checked(
+        git_command(mirror)
+            .args(["bundle", "create"])
+            .arg(path)
+            .args(["HEAD", "--branches", "--tags"]),
+    )?;
+    checked(git_command(mirror).args(["bundle", "verify"]).arg(path))?;
+    Ok(())
+}
+
+pub fn restore(src: &Path, dest: &Path) -> Result<String> {
+    ensure!(!dest.try_exists()?, "restore requires a new destination");
+    let target = std::env::current_dir()?.join(dest);
+    let tmp = tempfile::tempdir_in(target.parent().context("restore parent")?)?;
+    checked(
+        git_command(Path::new("/"))
+            .args(["clone", "--no-local", "--bare", "--"])
+            .arg(src.canonicalize()?)
+            .arg(tmp.path()),
+    )?;
+    let sha = verify(tmp.path())?;
+    fs::rename(tmp.path(), target)?;
+    Ok(sha)
+}
+
+pub fn run(client: &crate::ipc::Client, v: &Vcs, name: &str, repo: &Repo) -> Result<Value> {
+    use crate::ipc::Message;
+    ensure!(
+        !v.dry_run || !matches!(v.action, Action::Mirror | Action::Bundle | Action::Restore),
+        "--dry-run is unsupported for this VCS action"
+    );
+    match v.action {
+        Action::Mirror => client.call(Message::Mirror { repo: name.into() }),
+        Action::Verify => client.call(Message::Verify { repo: name.into() }),
+        Action::Bundle | Action::Restore => {
+            let dest =
+                std::env::current_dir()?.join(v.output.as_ref().context("provide --output")?);
+            let tmp = tempfile::tempdir_in(dest.parent().context("output parent")?)?;
+            let path = tmp.path().join("backup.bundle");
+            if let Some(src) = &v.bundle {
+                ensure!(
+                    matches!(v.action, Action::Restore),
+                    "--bundle is a restore input"
+                );
+                return Ok(json!({"sha":restore(src,&dest)?,"restored":dest}));
+            }
+            client.bundle(name, &path)?;
+            if matches!(v.action, Action::Bundle) {
+                fs::hard_link(&path, &dest)?;
+                Ok(json!({"bundle":dest}))
+            } else {
+                Ok(json!({"sha":restore(&path,&dest)?,"restored":dest}))
+            }
+        }
+        Action::Divergence | Action::PushRemote => {
+            let snapshot = client.call(Message::Verify { repo: name.into() })?;
+            let tip = snapshot["sha"].as_str().context("missing mirror tip")?;
+            crate::config::slug(&v.remote)?;
+            let push = matches!(v.action, Action::PushRemote);
+            let remote = if v.online || push {
+                let out = checked(
+                    Command::new("/usr/bin/git")
+                        .arg("-C")
+                        .arg(&repo.path)
+                        .args(["ls-remote", "--exit-code", "--refs", &v.remote, MAIN]),
+                )?;
+                let (sha, reference) = out.split_once('\t').context("missing remote ref")?;
+                ensure!(
+                    reference == MAIN && lower_hex(sha, 40),
+                    "invalid remote main"
+                );
+                sha.to_owned()
+            } else {
+                rev(&repo.path, &format!("refs/remotes/{}/main", v.remote))?
+            };
+            let state = if tip == remote {
+                "equal"
+            } else if git(&repo.path, &["merge-base", "--is-ancestor", &remote, tip]).is_ok() {
+                "ahead"
+            } else if git(&repo.path, &["merge-base", "--is-ancestor", tip, &remote]).is_ok() {
+                "behind"
+            } else {
+                "diverged"
+            };
+            if push {
+                ensure!(
+                    rev(&repo.path, MAIN)? == tip && matches!(state, "equal" | "ahead"),
+                    "refusing stale or divergent push"
+                );
+                if !v.dry_run && state == "ahead" {
+                    checked(
+                        Command::new("/usr/bin/git")
+                            .arg("-C")
+                            .arg(&repo.path)
+                            .args(["push", "--porcelain", &v.remote, &format!("{tip}:{MAIN}")]),
+                    )?;
+                }
+            }
+            Ok(
+                json!({"state":state,"sha":tip,"remote_sha":remote,"online":v.online||push,"dry_run":v.dry_run}),
+            )
+        }
+    }
+}

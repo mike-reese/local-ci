@@ -1,0 +1,3177 @@
+use super::*;
+use crate::config::{ArtifactSpec, DeployRules, PublishConfig};
+use crate::ipc::{self, Client, Message};
+use crate::{execute, Cli};
+use anyhow::anyhow;
+use clap::Parser;
+use ring::signature::Ed25519KeyPair;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+struct Fixture {
+    root: TempDir,
+    source: PathBuf,
+    data: PathBuf,
+    config: PathBuf,
+    name: String,
+    engine: Arc<Engine>,
+    client: Client,
+    socket: PathBuf,
+    _socket_dir: File,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn owner() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+fn key() -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap()
+}
+
+fn app_artifacts() -> ArtifactSpec {
+    ArtifactSpec {
+        binary: "app".into(),
+        web_archive: "web.tar".into(),
+        binary_build: vec![
+            "cargo".into(),
+            "build".into(),
+            "--locked".into(),
+            "--release".into(),
+            "--bin".into(),
+            "app".into(),
+        ],
+        binary_output: Some("release/app".into()),
+        version_prefix: Some("app".into()),
+        web_build: vec![
+            "npm".into(),
+            "--prefix".into(),
+            "web".into(),
+            "run".into(),
+            "build".into(),
+        ],
+        web_dist: "web/dist".into(),
+        deploy_state: None,
+        rules: DeployRules::default(),
+    }
+}
+
+fn site_publish() -> PublishConfig {
+    PublishConfig {
+        dirs: vec!["dist".into(), "migrations".into()],
+        required_files: vec!["dist/index.html".into()],
+        preview_cmd: vec![
+            "publish-tool".into(),
+            "preview".into(),
+            "--name".into(),
+            "pr-{pr_number}".into(),
+            "--message".into(),
+            "{pr_title}".into(),
+            "--dir".into(),
+            "{sealed_dir}".into(),
+        ],
+        production_cmd: vec![
+            "publish-tool".into(),
+            "deploy".into(),
+            "--dir".into(),
+            "{sealed_dir}".into(),
+        ],
+        env_file: None,
+    }
+}
+
+fn sample_repo(name: &str, repo_path: PathBuf) -> Repo {
+    let mut repo = Repo {
+        path: repo_path,
+        github: Some(format!("acme/{name}")),
+        max_bytes: None,
+        review: vec![],
+        steps: vec![],
+        review_steps: vec![],
+        workflow: None,
+        check: vec!["/usr/bin/test".into(), "-f".into(), "content".into()],
+        pnpm: false,
+        incremental: false,
+        threads: None,
+        memory_mib: None,
+        env: BTreeMap::new(),
+        artifacts: None,
+        publish: None,
+    };
+    match name {
+        "app" => {
+            repo.check = vec![];
+            repo.steps = vec![
+                vec![
+                    "pnpm".into(),
+                    "--dir".into(),
+                    "web".into(),
+                    "install".into(),
+                    "--frozen-lockfile".into(),
+                    "--offline".into(),
+                ],
+                vec!["./scripts/checks/run-all.sh".into()],
+            ];
+            repo.pnpm = true;
+            repo.incremental = true;
+            repo.threads = Some(10);
+            repo.memory_mib = Some(14_336);
+            repo.artifacts = Some(app_artifacts());
+        }
+        "web-site" => {
+            repo.check = vec![];
+            repo.steps = vec![
+                vec![
+                    "cargo".into(),
+                    "fmt".into(),
+                    "--all".into(),
+                    "--check".into(),
+                ],
+                vec!["cargo".into(), "test".into(), "--locked".into()],
+                vec!["./scripts/build.sh".into(), "--release".into()],
+            ];
+            repo.review_steps = vec![
+                vec![
+                    "cargo".into(),
+                    "fmt".into(),
+                    "--all".into(),
+                    "--check".into(),
+                ],
+                vec!["cargo".into(), "test".into(), "--locked".into()],
+                vec!["./scripts/build.sh".into(), "--noindex".into()],
+            ];
+            repo.publish = Some(site_publish());
+        }
+        "service" => {
+            repo.check = vec![];
+            repo.steps = vec![
+                vec![
+                    "python3".into(),
+                    "scripts/check_version.py".into(),
+                    "{prior_sha}".into(),
+                ],
+                vec![
+                    "cargo".into(),
+                    "test".into(),
+                    "--workspace".into(),
+                    "--locked".into(),
+                ],
+            ];
+            repo.review_steps = vec![vec![
+                "python3".into(),
+                "scripts/check_version.py".into(),
+                "{prior_sha}".into(),
+            ]];
+        }
+        "cli-tool" => {
+            repo.check = vec![];
+            repo.steps = vec![
+                vec![
+                    "cargo".into(),
+                    "clippy".into(),
+                    "--all-targets".into(),
+                    "--locked".into(),
+                ],
+                vec!["./scripts/check-all.sh".into(), "--full".into()],
+                vec![
+                    "cargo".into(),
+                    "build".into(),
+                    "--release".into(),
+                    "--locked".into(),
+                ],
+            ];
+            repo.review = vec!["./scripts/check-all.sh".into()];
+        }
+        _ => {}
+    }
+    repo
+}
+
+fn source(dir: &Path) -> Result<()> {
+    fs::create_dir(dir)?;
+    vcs::git(dir, &["init", "--initial-branch=main"])?;
+    let mut import = Command::new("/usr/bin/git")
+        .current_dir(dir)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    import.stdin.take().unwrap().write_all(b"commit refs/heads/main\nmark :1\ncommitter Fixture <ci@example.invalid> 1000000000 +0000\ndata 4\nbase\nM 100644 inline content\ndata 2\nv1\n\ncommit refs/heads/main\nmark :2\ncommitter Fixture <ci@example.invalid> 1000000001 +0000\ndata 4\ntest\nfrom :1\nM 100644 inline content\ndata 2\nv2\n\ncommit refs/heads/topic\nmark :3\ncommitter Fixture <ci@example.invalid> 1000000002 +0000\ndata 5\ntopic\nfrom :2\n\ncommit refs/heads/next\ncommitter Fixture <ci@example.invalid> 1000000004 +0000\ndata 4\nnext\nfrom :3\n\ncommit refs/heads/diverged\ncommitter Fixture <ci@example.invalid> 1000000003 +0000\ndata 5\nother\nfrom :1\n\ndone\n")?;
+    ensure!(import.wait()?.success(), "fixture import failed");
+    vcs::git(dir, &["reset", "--hard", "HEAD"])?;
+    Ok(())
+}
+
+impl Fixture {
+    fn new(name: &str) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let data = root.path().join("data");
+        let repo_path = root.path().join("repo");
+        for dir in ["jobs", "cache/targets", "receipts", "mirrors"] {
+            fs::create_dir_all(data.join(dir))?;
+        }
+        source(&repo_path)?;
+        for dep_name in [
+            "cargo/registry/cache",
+            "cargo/registry/index",
+            "pnpm/v10/files",
+            "pnpm/v10/index",
+        ] {
+            let store = data.join("cache/dependencies").join(dep_name);
+            fs::create_dir_all(&store)?;
+            fs::write(store.join("package"), "seed")?;
+        }
+        let config = root.path().join("repos.toml");
+        let mut reg = Registry::default();
+        reg.repos
+            .insert(name.into(), sample_repo(name, repo_path.clone()));
+        fs::write(&config, toml::to_string(&reg)?)?;
+        let engine = Arc::new(Engine::open(
+            &data,
+            Registry::read(&config)?,
+            key(),
+            None,
+            owner(),
+            "engine".into(),
+        )?);
+        let fd = File::open(root.path())?;
+        let socket = PathBuf::from(format!("/proc/self/fd/{}/ci.sock", fd.as_raw_fd()));
+        let listener = UnixListener::bind(&socket)?;
+        let server = engine.clone();
+        let thread = std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let stream = connection.unwrap();
+                if ipc::serve(stream, owner(), &server).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            root,
+            source: repo_path,
+            data,
+            config,
+            name: name.into(),
+            engine,
+            client: Client::fixture(socket.clone()),
+            socket,
+            _socket_dir: fd,
+            thread: Some(thread),
+        })
+    }
+
+    fn cli(&self, args: &[&str]) -> Result<(Value, bool)> {
+        let cli = Cli::try_parse_from(
+            [
+                "ci-guard",
+                "--config",
+                self.config.to_str().unwrap(),
+                "--state-dir",
+                self.root.path().to_str().unwrap(),
+                "--json",
+            ]
+            .into_iter()
+            .chain(args.iter().copied()),
+        )?;
+        execute(cli, &self.client)
+    }
+
+    fn query(&self, branch: &str) -> Result<Selector> {
+        let git_ref = format!("refs/heads/{branch}");
+        let sha = vcs::rev(&self.source, &git_ref)?;
+        Ok(Selector {
+            repo: self.name.clone(),
+            scope: if git_ref == MAIN {
+                Scope::Landed
+            } else {
+                Scope::Review
+            },
+            git_ref,
+            sha: Some(sha),
+            prior_sha: None,
+        })
+    }
+
+    fn status(&self) -> Result<Value> {
+        self.client.call(Message::Status {
+            repo: self.name.clone(),
+        })
+    }
+
+    fn publish(&self, engine: &Engine, query: &Selector, bootstrap: bool) -> Result<Value> {
+        let after = query.sha.clone().unwrap();
+        let before = match &query.prior_sha {
+            Some(sha) => sha.clone(),
+            None => vcs::rev(&self.source, &format!("{after}^1"))?,
+        };
+        let op = if bootstrap {
+            "bootstrap_main"
+        } else {
+            "record_landing"
+        };
+        let request = json!({"op":op,"repo":query.repo,"before":before,"after":after});
+        let (ack, _) = ipc::dispatch(engine, 0, owner(), serde_json::from_value(request)?)?;
+        assert_eq!(ack["repo"], query.repo);
+        assert_eq!(ack["before"], before);
+        assert_eq!(ack["after"], after);
+        assert!(ack["job_id"].as_u64().unwrap() > 0);
+        Ok(ack)
+    }
+
+    fn bootstrap(&self) -> Result<()> {
+        self.publish(&self.engine, &self.query("main")?, true)?;
+        Ok(())
+    }
+
+    fn advance(&self) -> Result<()> {
+        self.publish(&self.engine, &self.query("main")?, false)?;
+        Ok(())
+    }
+
+    fn claim(&self, branch: &str) -> Result<Job> {
+        if branch == "main" {
+            self.bootstrap()?;
+        }
+        self.client.submit(self.query(branch)?, false)?;
+        self.engine.claim(&self.name)?.context("missing queued job")
+    }
+
+    fn reopen(&self) -> Result<Engine> {
+        Engine::open(
+            &self.data,
+            Registry::read(&self.config)?,
+            key(),
+            None,
+            owner(),
+            "engine".into(),
+        )
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Ok(stream) = UnixStream::connect(&self.socket) {
+            drop(stream);
+        }
+        self.thread.take().unwrap().join().unwrap();
+        for entry in walkdir::WalkDir::new(self.data.join("jobs"))
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_dir() {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn offline_scratch_run_mirror_bundle_restore_and_exact_bytes() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let (missing, ok) = f.cli(&["status", "--repo", "example"])?;
+    assert!(!ok);
+    assert_eq!(missing["state"], "no_runs");
+    f.bootstrap()?;
+    let (accepted, ok) = f.cli(&["run", "--repo", "example", "--no-wait"])?;
+    assert!(ok);
+    let query = f.query("main")?;
+    let same = f.client.submit(query.clone(), false)?;
+    assert_eq!(accepted["job"]["job_id"], same.job_id);
+    assert_eq!(f.status()?["state"], "queued");
+    let job = f.engine.claim(&f.name)?.unwrap();
+    assert_eq!(f.status()?["state"], "running");
+    f.engine.run_job(&job, |job_id| {
+        let dir = f.data.join("jobs").join(job_id.to_string());
+        let req: runner::Request = read_json(&dir.join("request.json"))?;
+        runner::execute(&dir, &req, 1)?;
+        assert_eq!(fs::read(dir.join("src/content"))?, b"v2");
+        fs::write(req.target.join("measured"), vec![0u8; 16384])?;
+        Ok(())
+    })?;
+    assert!(!f.data.join("jobs/1/src").exists() && !f.data.join("jobs/1/out").exists());
+    let status = f.status()?;
+    assert_eq!(
+        status["target_bytes"],
+        gc::measure(&gc::root(&f.data, "example"))?
+    );
+    assert_eq!(status.as_object().unwrap().len(), 8);
+    assert_eq!(status["state"], "passed");
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["attempt"], 1);
+    assert_eq!(status["run_id"], 1);
+    assert_eq!(status["sha"], query.sha.as_ref().unwrap().as_str());
+    let (passed, ok) = f.cli(&["status", "--repo", "example"])?;
+    assert!(ok && passed["receipt"]["signature"].as_str().unwrap().len() == 128);
+    let restored = f.root.path().join("restored.git");
+    let backup = f.root.path().join("example.bundle");
+    for action in ["mirror", "verify"] {
+        assert_eq!(
+            f.cli(&["vcs", action, "--repo", "example"])?.0["sha"],
+            status["sha"]
+        );
+    }
+    f.cli(&[
+        "vcs",
+        "bundle",
+        "--repo",
+        "example",
+        "--output",
+        backup.to_str().unwrap(),
+    ])?;
+    f.cli(&[
+        "vcs",
+        "restore",
+        "--repo",
+        "example",
+        "--bundle",
+        backup.to_str().unwrap(),
+        "--output",
+        restored.to_str().unwrap(),
+    ])?;
+    assert_eq!(vcs::verify(&restored)?, query.sha.unwrap());
+    assert_eq!(vcs::rev(&restored, "topic")?, vcs::rev(&f.source, "topic")?);
+    Ok(())
+}
+
+#[test]
+fn peer_credentials_and_unknown_signing_requests_are_rejected() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let (mut client, server) = UnixStream::pair()?;
+    writeln!(client, "{}", json!({"op":"mirror","repo":"example"}))?;
+    assert!(ipc::serve(server, owner() + 1, &f.engine).is_err());
+    drop(client);
+    for line in [
+        r#"{"op":"sign","payload":{}}"#,
+        r#"{"op":"status","repo":"example","state":"passed"}"#,
+        r#"{"op":"mirror","repo":"../../outside"}"#,
+        r#"{"op":"status","repo":"example"}"#,
+    ] {
+        let mut stream = UnixStream::connect(&f.socket)?;
+        writeln!(stream, "{line}")?;
+        let mut text = String::new();
+        stream.read_to_string(&mut text)?;
+        assert_eq!(text.lines().count(), 1);
+        assert!(serde_json::from_str::<Value>(&text)?["error"].is_string());
+    }
+    let key_path = f.root.path().join("ci-signer.key");
+    fs::write(&key_path, "private")?;
+    fs::set_permissions(key_path, fs::Permissions::from_mode(0o644))?;
+    assert!(load_key(f.root.path()).is_err());
+    Ok(())
+}
+
+#[test]
+fn restart_retry_and_supersession_never_reuse_tree_only_evidence() -> Result<()> {
+    let f = Fixture::new("service")?;
+    let main = f.query("main")?;
+    let mut wrong = main.clone();
+    wrong.prior_sha = main.sha.clone();
+    assert!(f.client.submit(wrong, false).is_err());
+    let first = f.claim("main")?;
+    assert_eq!(f.client.submit(main.clone(), false)?.job_id, first.job_id);
+    let restart = f.reopen()?;
+    assert_eq!(restart.status("service")?["state"], "failed");
+    assert_eq!(restart.submit(main.clone(), false)?.state, State::Failed);
+    let second = restart.submit(main.clone(), true)?;
+    assert_eq!(second.identity.run_id, first.identity.run_id);
+    assert_eq!(second.identity.attempt, 2);
+    assert_eq!(restart.submit(main.clone(), true)?.job_id, second.job_id);
+    let second = restart.claim(&f.name)?.unwrap();
+    restart.finish(&second, Ok(None))?;
+    let reopened = f.reopen()?;
+    assert_eq!(reopened.submit(main.clone(), false)?.state, State::Passed);
+    let tip = vcs::rev(&f.source, "topic")?;
+    vcs::git(&f.source, &["update-ref", MAIN, &tip])?;
+    assert!(reopened.status("service").is_err());
+    assert!(reopened.submit(main.clone(), false).is_err());
+    f.publish(&reopened, &f.query("main")?, false)?;
+    let third = reopened.submit(f.query("main")?, false)?;
+    assert_ne!(third.identity.run_id, first.identity.run_id);
+    assert_eq!(third.identity.revision.tree, first.identity.revision.tree);
+    assert_eq!(reopened.lookup(&main)?.unwrap().job.state, State::Passed);
+    let third = reopened.claim(&f.name)?.unwrap();
+    reopened.finish(&third, Err(anyhow!("worker crash")))?;
+    assert_eq!(reopened.status("service")?["state"], "failed");
+    assert_eq!(
+        reopened.read_receipt(&third)?.payload.verdict,
+        Verdict::Failed
+    );
+    Ok(())
+}
+
+#[test]
+fn review_is_separate_and_never_authorizes_production_publish() -> Result<()> {
+    let f = Fixture::new("web-site")?;
+    let job = f.claim("topic")?;
+    complete_publish(&f, &job)?;
+    assert!(f.status().is_err());
+    let (preview, ok) = f.cli(&[
+        "deploy",
+        "--repo",
+        "web-site",
+        "--ref",
+        "refs/heads/topic",
+        "--preview",
+        "--pr-number",
+        "7",
+        "--dry-run",
+    ])?;
+    assert!(ok);
+    assert_eq!(preview["command"][1], "preview");
+    assert_eq!(preview["command"][3], "pr-7");
+    assert!(f
+        .cli(&[
+            "deploy",
+            "--repo",
+            "web-site",
+            "--ref",
+            "refs/heads/topic",
+            "--dry-run"
+        ])
+        .is_err());
+    let job = f.claim("main")?;
+    complete_publish(&f, &job)?;
+    let (prod, ok) = f.cli(&["deploy", "--repo", "web-site", "--production", "--dry-run"])?;
+    assert!(ok);
+    assert_eq!(prod["command"][1], "deploy");
+    assert!(f
+        .cli(&[
+            "deploy",
+            "--repo",
+            "web-site",
+            "--preview",
+            "--dry-run",
+            "--pr-number",
+            "7"
+        ])
+        .is_err());
+    Ok(())
+}
+
+fn frame(f: &Fixture, request: &str) -> Result<Value> {
+    let mut conn = UnixStream::connect(&f.socket)?;
+    writeln!(conn, "{request}")?;
+    let mut line = String::new();
+    conn.read_to_string(&mut line)?;
+    ensure!(
+        line.ends_with('\n') && line.lines().count() == 1,
+        "invalid status framing"
+    );
+    Ok(serde_json::from_str(&line)?)
+}
+
+const STATUS: &str = r#"{"op":"status","repo":"app"}"#;
+const LOOKUP: &str = r#"{"op":"lookup","query":{"repo":"app","scope":"landed","git_ref":"refs/heads/main","sha":null,"prior_sha":null}}"#;
+
+#[test]
+fn non_owner_peer_is_denied_except_for_root_evidence_reads() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let _job = f.claim("main")?;
+    let submit = serde_json::to_string(&Message::Submit {
+        query: f.query("main")?,
+        retry: true,
+    })?;
+    for request in [
+        STATUS,
+        LOOKUP,
+        &submit,
+        r#"{"op":"gc","repo":"app","dry_run":false}"#,
+    ] {
+        let (mut client, server) = UnixStream::pair()?;
+        let peer = rustix::net::sockopt::socket_peercred(&server)?.uid.as_raw();
+        assert_eq!(peer, owner());
+        writeln!(client, "{request}")?;
+        let served = ipc::serve(server, owner() + 1, &f.engine);
+        if peer != 0 {
+            assert_eq!(served.unwrap_err().to_string(), "unauthorized socket peer");
+        } else if matches!(request, STATUS | LOOKUP) {
+            served?;
+            let reply: Value = serde_json::from_reader(client)?;
+            assert!(reply.get("error").is_none());
+        } else {
+            served?;
+            let reply: Value = serde_json::from_reader(client)?;
+            assert_eq!(reply["error"], "unauthorized socket operation");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn verifier_frames_sealed_digests_and_private_receipt() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let job = f.claim("main")?;
+    let dir = f.data.join("jobs").join(job.job_id.to_string());
+    let out = dir.join("out");
+    fs::create_dir_all(&out)?;
+    fs::write(gc::root(&f.data, &f.name).join("measured"), vec![42; 8192])?;
+    fs::write(out.join("app"), b"rust bytes")?;
+    fs::write(out.join("web.tar"), b"web bytes")?;
+    let spec = app_artifacts();
+    let hashes = runner::seal(
+        &f.data,
+        job.job_id,
+        owner(),
+        &runner::PriorSeal::default(),
+        &spec,
+    )?;
+    fs::write(out.join("app"), b"altered after sealing")?;
+    f.engine.finish(&job, Ok(Some(hashes)))?;
+    let lookup = frame(&f, LOOKUP)?;
+    let status = frame(&f, STATUS)?;
+    assert_eq!(
+        lookup.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["job", "receipt"]
+    );
+    assert_eq!(
+        lookup["job"],
+        json!({"job_id":job.job_id,"identity":job.identity,"state":"passed","reason":""})
+    );
+    assert_eq!(
+        lookup["receipt"]["payload"]["rust_sha256"],
+        hash_file(&dir.join("sealed/app"))?
+    );
+    assert_eq!(
+        lookup["receipt"]["payload"]["web_sha256"],
+        hash_file(&dir.join("sealed/web.tar"))?
+    );
+    assert_eq!(fs::read(dir.join("sealed/app"))?, b"rust bytes");
+    assert_eq!(
+        status,
+        json!({"version":1,"repo":f.name,"ok":true,"state":"passed","sha":job.identity.revision.sha,"run_id":1,"attempt":1,"target_bytes":gc::measure(&gc::root(&f.data,&f.name))?})
+    );
+    assert_eq!(
+        f.engine.path(&job).metadata()?.permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(f.engine.path(&job))?;
+    assert!(frame(&f, STATUS)?["error"].is_string());
+    assert!(frame(&f, LOOKUP)?["error"].is_string());
+    Ok(())
+}
+
+#[test]
+fn verifier_missing_target_fails_closed_even_after_success() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let job = f.claim("main")?;
+    let target = gc::root(&f.data, &f.name);
+    fs::create_dir_all(&target)?;
+    fs::write(target.join("probe"), vec![0xAA; 4096])?;
+    let out = f.data.join("jobs").join(job.job_id.to_string()).join("out");
+    fs::create_dir_all(&out)?;
+    fs::write(out.join("app"), b"app")?;
+    fs::write(out.join("web.tar"), b"web")?;
+    let spec = app_artifacts();
+    let hashes = runner::seal(
+        &f.data,
+        job.job_id,
+        owner(),
+        &runner::PriorSeal::default(),
+        &spec,
+    )?;
+    f.engine.finish(&job, Ok(Some(hashes)))?;
+    assert_eq!(frame(&f, STATUS)?["state"], "passed");
+    fs::remove_dir_all(&target)?;
+    let response = frame(&f, STATUS)?;
+    assert!(response["error"].is_string() && response.get("target_bytes").is_none());
+    assert!(f.cli(&["status", "--repo", "app"]).is_err());
+    assert!(!target.exists());
+    std::os::unix::fs::symlink(f.root.path(), &target)?;
+    assert!(frame(&f, STATUS)?["error"].is_string());
+    Ok(())
+}
+
+#[test]
+fn forged_wrong_policy_wrong_attempt_and_omitted_fields_do_not_pass() -> Result<()> {
+    let f = Fixture::new("service")?;
+    let job = f.claim("main")?;
+    f.engine.finish(&job, Ok(None))?;
+    let proof = f.engine.read_receipt(&job)?;
+    let public = key();
+    let mut expected = job.identity.clone();
+    expected.attempt += 1;
+    assert!(proof
+        .verify(public.public_key().as_ref(), &expected, false)
+        .is_err());
+    expected = job.identity.clone();
+    expected.revision.policy_sha256 = "a".repeat(64);
+    assert!(proof
+        .verify(public.public_key().as_ref(), &expected, false)
+        .is_err());
+    let mut value = json!(proof);
+    assert!(value["payload"]["web_sha256"].is_null());
+    for field in ["web_sha256", "rust_sha256"] {
+        let mut missing = value.clone();
+        missing["payload"].as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<Receipt>(missing).is_err());
+    }
+    value["payload"]["extra"] = json!(true);
+    assert!(serde_json::from_value::<Receipt>(value.clone()).is_err());
+    value["payload"].as_object_mut().unwrap().remove("extra");
+    value["payload"]["issued_at"] = json!(1);
+    atomic(&f.engine.path(&job), &serde_json::to_vec(&value)?, 0o600)?;
+    assert!(f.status().is_err());
+    assert!(f.client.lookup(&f.query("main")?).is_err());
+    Ok(())
+}
+
+#[test]
+fn batch_binds_each_member_and_never_grants_release_or_closure() -> Result<()> {
+    let f = Fixture::new("service")?;
+    let job = f.claim("main")?;
+    f.engine.finish(&job, Ok(None))?;
+    let r = &job.identity.revision;
+    let path = f.root.path().join("batch.json");
+    let batch = json!({
+        "state": "prepared",
+        "pr_url": "https://github.com/acme/service/pull/23",
+        "projection": {
+            "version": 1,
+            "boundary": "private_fast",
+            "manifest": {
+                "manifest_sha256": "f".repeat(64),
+                "candidate": {
+                    "tip": r.sha,
+                    "tree": r.tree,
+                    "base": r.prior_sha,
+                    "destination": MAIN,
+                    "members": [
+                        {"id": "one", "head_sha": "a".repeat(40)},
+                        {"id": "two", "head_sha": "b".repeat(40)}
+                    ],
+                    "sources": [
+                        {"tasks": ["item-10"]},
+                        {"tasks": ["item-20"]}
+                    ]
+                }
+            }
+        },
+        "tasks": [
+            {"member": "one", "task": "item-10", "project": "proj-1"},
+            {"member": "two", "task": "item-20", "project": "proj-2"}
+        ]
+    });
+    let observe = |input: &Value, attempt: &str| -> Result<(Value, bool)> {
+        fs::write(&path, serde_json::to_vec(input)?)?;
+        f.cli(&[
+            "observe",
+            "--repo",
+            "service",
+            "--sha",
+            &r.sha,
+            "--event",
+            "push",
+            "--ref",
+            MAIN,
+            "--run-id",
+            "1",
+            "--attempt",
+            attempt,
+            "--require-job",
+            "local-ci",
+            "--batch",
+            path.to_str().unwrap(),
+        ])
+    };
+    let (out, ok) = observe(&batch, "1")?;
+    assert!(ok, "{out}");
+    assert_eq!(out["batch"]["tasks"], batch["tasks"]);
+    assert_eq!(out["release_authority"], false);
+    assert_eq!(out["delivery"], "awaiting_verification");
+    assert!(!observe(&batch, "2")?.1);
+    for (pointer, bad) in [
+        ("/state", json!("queued")),
+        ("/tasks/0/task", json!("item-20")),
+        ("/tasks/0/project", json!("item-10")),
+        ("/pr_url", json!("https://github.com/wrong/service/pull/1")),
+        (
+            "/projection/manifest/candidate/sources/0/tasks",
+            json!(["item-10", "item-11"]),
+        ),
+        ("/projection/manifest/candidate/tip", json!("c".repeat(40))),
+        (
+            "/projection/manifest/candidate/destination",
+            json!("refs/heads/other"),
+        ),
+    ] {
+        let mut changed = batch.clone();
+        *changed.pointer_mut(pointer).unwrap() = bad;
+        let (out, ok) = observe(&changed, "1")?;
+        assert!(!ok && out["state"] == "held", "{pointer}");
+    }
+    Ok(())
+}
+
+#[test]
+fn gc_honors_leases_and_dry_run_even_when_over_budget() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let root = gc::root(&f.data, &f.name);
+    let live = root.join("f".repeat(64));
+    let old = root.join("1".repeat(64));
+    let lease = gc::acquire(&live)?;
+    drop(gc::acquire(&old)?);
+    for dir in [&live, &old] {
+        fs::write(dir.join("artifact"), vec![1; 8192])?;
+    }
+    let preview = gc::prune(&root, 0, true)?;
+    assert!(old.is_dir() && live.is_dir());
+    assert_eq!(preview.leased, 1);
+    let first = gc::prune(&root, 0, false)?;
+    assert_eq!(first.removed, preview.removed);
+    assert!(!old.exists() && live.is_dir());
+    assert!(gc::prune(&root, 0, false)?.removed.is_empty());
+    drop(lease);
+    gc::prune(&root, 0, false)?;
+    assert!(!live.exists());
+    let outside = f.root.path().join("unrelated");
+    fs::create_dir(&outside)?;
+    std::os::unix::fs::symlink(&outside, &live)?;
+    assert!(gc::prune(&root, 0, false).is_err());
+    assert!(outside.is_dir());
+    Ok(())
+}
+
+#[test]
+fn post_build_gc_prunes_stale_generations_without_wiping_active_target() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let mut reg = Registry::read(&f.config)?;
+    reg.repos.get_mut(&f.name).unwrap().max_bytes = Some(1);
+    fs::write(&f.config, toml::to_string(&reg)?)?;
+    let engine = f.reopen()?;
+    let root = gc::root(&f.data, &f.name);
+    let stale = root.join("0".repeat(64));
+    drop(gc::acquire(&stale)?);
+    fs::write(stale.join("old.rlib"), vec![1; 8192])?;
+
+    f.publish(&engine, &f.query("main")?, true)?;
+    let job = engine.claim(&f.name)?.context("missing queued job")?;
+    let active = gc::target(&f.data, &f.source, &job.identity.revision)?;
+    let result = engine.build(&job, |_| {
+        fs::write(active.join("warm.rlib"), vec![2; 8192])?;
+        Ok(())
+    });
+    engine.finish(&job, result)?;
+
+    assert!(
+        !stale.exists(),
+        "stale unleased generation should be pruned"
+    );
+    assert!(
+        active.join("warm.rlib").is_file(),
+        "post-build GC must preserve the active build target even above budget"
+    );
+    assert_eq!(gc::prune(&root, 0, false)?.removed, vec![active.clone()]);
+    assert!(!active.exists());
+    Ok(())
+}
+
+#[test]
+fn offline_remote_divergence_preserves_mirror_and_never_pushes() -> Result<()> {
+    let f = Fixture::new("service")?;
+    let original = f.engine.sync(&f.name)?;
+    let remote = "refs/remotes/origin/main";
+    for (name, expected) in [
+        ("main", "equal"),
+        ("main^", "ahead"),
+        ("topic", "behind"),
+        ("diverged", "diverged"),
+    ] {
+        let sha = vcs::rev(&f.source, name)?;
+        vcs::git(&f.source, &["update-ref", remote, &sha])?;
+        let (out, ok) = f.cli(&["vcs", "divergence", "--repo", "service"])?;
+        assert_eq!(out["state"], expected);
+        assert_eq!(out["online"], false);
+        assert_eq!(ok, matches!(expected, "equal" | "ahead"));
+    }
+    let other = vcs::rev(&f.source, "diverged")?;
+    vcs::git(&f.source, &["update-ref", MAIN, &other])?;
+    assert!(f.engine.sync(&f.name).is_err());
+    assert_eq!(
+        f.cli(&["vcs", "verify", "--repo", "service"])?.0["sha"],
+        original
+    );
+    Ok(())
+}
+
+#[test]
+fn landed_worker_without_prior_pass_sets_full_gate_env() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let job = f.claim("main")?;
+    let dir = f.data.join("jobs").join(job.job_id.to_string());
+    let repo = f.engine.registry.repo(&f.name)?;
+    let (_dir, _lease) = runner::stage(
+        &f.data,
+        job.job_id,
+        &job.identity,
+        repo,
+        owner(),
+        runner::PriorSeal::default(),
+        None,
+    )?;
+    let mut request: runner::Request = read_json(&dir.join("request.json"))?;
+    request.steps = vec![vec![
+        "bash".into(),
+        "-ec".into(),
+        r#"printf '%s\n' "$LOCAL_CI_BUILD_SHA" "$LOCAL_CI_DIFF_BASE" "$LOCAL_CI_FULL_GATE" "${RUSTC_WRAPPER-unset}" > "$TMPDIR/plan"
+exit 1"#
+            .into(),
+    ]];
+    assert!(runner::execute(&dir, &request, 1).is_err());
+    assert_eq!(
+        fs::read_to_string(dir.join("out/tmp/plan"))?,
+        format!(
+            "{}\n{}\n1\nunset\n",
+            job.identity.revision.sha, job.identity.revision.prior_sha
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn stale_web_output_is_rejected_without_relabeling_it() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dist = temp.path();
+    let version = dist.join("build.txt");
+    let sha = "b".repeat(40);
+    fs::write(dist.join("index.html"), b"<main>ready</main>")?;
+    assert!(runner::verify_web(dist, &sha).is_err());
+    fs::write(&version, "ci")?;
+    assert!(runner::verify_web(dist, &sha).is_err());
+    assert_eq!(fs::read_to_string(&version)?, "ci");
+    fs::write(&version, &sha)?;
+    runner::verify_web(dist, &sha)?;
+    std::os::unix::fs::symlink(&version, dist.join("copy"))?;
+    assert!(runner::verify_web(dist, &sha).is_err());
+    Ok(())
+}
+
+#[test]
+fn declarative_policies_are_enforced_and_each_mirror_restores_offline() -> Result<()> {
+    for name in ["service", "app", "web-site", "cli-tool"] {
+        let f = Fixture::new(name)?;
+        let job = f.claim("main")?;
+        let repo = f.engine.registry.repo(name)?;
+        let plan = runner::steps(repo, &job.identity);
+        let commands: Vec<_> = plan.iter().map(|v| v.join(" ")).collect();
+        match name {
+            "app" => {
+                assert_eq!(
+                    commands[0],
+                    "pnpm --dir web install --frozen-lockfile --offline"
+                );
+                assert_eq!(commands[1], "./scripts/checks/run-all.sh");
+            }
+            "service" => assert!(commands.contains(&format!(
+                "python3 scripts/check_version.py {}",
+                job.identity.revision.prior_sha
+            ))),
+            "cli-tool" => {
+                assert!(commands.contains(&"./scripts/check-all.sh --full".into()));
+                assert!(commands.iter().any(|s| s.contains("cargo clippy")));
+                assert!(commands.iter().any(|s| s.contains("cargo build --release")));
+            }
+            "web-site" => assert!(commands.iter().any(|s| s.ends_with("--release"))),
+            _ => unreachable!(),
+        }
+        let restored = f.root.path().join("restored.git");
+        f.cli(&[
+            "vcs",
+            "restore",
+            "--repo",
+            name,
+            "--output",
+            restored.to_str().unwrap(),
+        ])?;
+        assert_eq!(vcs::verify(&restored)?, job.identity.revision.sha);
+    }
+    Ok(())
+}
+
+#[test]
+fn shell_push_detection_tracks_cd_refspecs_and_skips_lookalikes() {
+    let cwd = Path::new("/repo");
+    for line in [
+        "git stash push",
+        "git commit -m 'git push'",
+        "echo \"git push origin topic\"",
+        "git push origin :old",
+        "git push -nu origin topic",
+        "git push -fd origin old",
+        "git push --dry-run origin topic",
+        "git log --grep push",
+    ] {
+        assert!(crate::push::actions(line, cwd).is_empty(), "{line}");
+    }
+    let pushes = crate::push::actions(
+        "(cd ../two && A=1 git -c color.ui=false -C sub push -o ci.skip upstream +topic:main other) ; gh pr merge 1",
+        cwd,
+    );
+    assert_eq!(pushes.len(), 3);
+    assert_eq!(pushes[0].cwd, Path::new("/repo/../two/sub"));
+    assert_eq!(pushes[0].remote, "upstream");
+    assert_eq!(pushes[0].source, "topic");
+    assert_eq!(pushes[0].destination.as_deref(), Some("main"));
+    assert_eq!(pushes[1].source, "other");
+    assert_eq!(pushes[2].cwd, cwd);
+    assert_eq!(pushes[2].source, MAIN);
+}
+
+#[test]
+fn hooks_use_per_conversation_state_idle_filter_block_limit_and_escalation_dedupe() -> Result<()> {
+    use crate::hooks;
+    use std::time::Duration;
+    let f = Fixture::new("example")?;
+    f.bootstrap()?;
+    let state = f.root.path();
+    let post = |conv: &str| {
+        hooks::post(
+            &json!({"conversationId":conv,"cwd":f.source,"toolCall":{"args":{"CommandLine":"git push origin main"}}}),
+            state,
+            &f.config,
+            &f.client,
+        )
+    };
+    let stop = |conv: &str, reason: &str, idle: bool| {
+        hooks::stop(
+            &json!({"session_id":conv,"terminationReason":reason,"fullyIdle":idle}),
+            state,
+            &f.client,
+            3,
+            Duration::ZERO,
+        )
+    };
+    assert_eq!(post("session-1")?, json!({}));
+    assert_eq!(post("session/2")?, json!({}));
+    assert_eq!(stop("session-1", "CANCELLED", true)?, json!({}));
+    assert_eq!(stop("session-1", "NO_TOOL_CALL", false)?, json!({}));
+    assert_eq!(stop("other", "NO_TOOL_CALL", true)?, json!({}));
+    for _ in 0..3 {
+        assert_eq!(
+            stop("session-1", "NO_TOOL_CALL", true)?["decision"],
+            "continue"
+        );
+        post("session-1")?;
+    }
+    assert_eq!(stop("session-1", "NO_TOOL_CALL", true)?, json!({}));
+    assert_eq!(
+        stop("session/2", "NO_TOOL_CALL", true)?["decision"],
+        "continue"
+    );
+    let job = f.engine.claim(&f.name)?.unwrap();
+    f.engine.finish(&job, Err(anyhow!("synthetic failure")))?;
+    let blocked = stop("session/2", "NO_TOOL_CALL", true)?;
+    assert!(blocked["reason"].as_str().unwrap().contains("failed"));
+    let stub = f.root.path().join("escalate-handler");
+    fs::write(
+        &stub,
+        r#"#!/usr/bin/bash
+set -eu
+echo "$LOCAL_CI_REPO:$LOCAL_CI_RUN_ID" >> "$0.calls"
+echo "escalated"
+"#,
+    )?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700))?;
+    let escalate = || {
+        f.cli(&[
+            "escalate",
+            "--repo",
+            "example",
+            "--run-id",
+            "1",
+            "--handler",
+            stub.to_str().unwrap(),
+        ])
+    };
+    assert_eq!(escalate()?.0["already_escalated"], false);
+    assert_eq!(escalate()?.0["already_escalated"], true);
+    assert_eq!(
+        fs::read_to_string(stub.with_extension("calls"))?,
+        "example:1\n"
+    );
+    assert_eq!(stop("session/2", "NO_TOOL_CALL", true)?, json!({}));
+    let (red, ok) = f.cli(&["watch", "--repo", "example", "--timeout", "0"])?;
+    assert!(!ok && red["state"] == "failed");
+    Ok(())
+}
+
+#[test]
+fn lifecycle_hook_runs_only_for_landed_main_targets() {
+    let target = Selector {
+        repo: "app".into(),
+        scope: Scope::Landed,
+        git_ref: MAIN.into(),
+        sha: Some("1".repeat(40)),
+        prior_sha: None,
+    };
+    let reminder = crate::lifecycle::sync(std::slice::from_ref(&target), |landed| {
+        assert_eq!(landed.len(), 1);
+        assert_eq!(landed[0].repo, "app");
+        Some(json!({"reminder": "Confirm release status for app"}))
+    })
+    .unwrap();
+    assert!(reminder.contains("Confirm release status"));
+
+    let review = Selector {
+        scope: Scope::Review,
+        ..target.clone()
+    };
+    assert!(crate::lifecycle::sync(&[review], |_| panic!("unexpected lifecycle sync")).is_none());
+    assert!(crate::lifecycle::sync(&[target], |_| None).is_none());
+}
+
+#[test]
+fn register_is_local_idempotent_and_validates_check_command() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let path = f.root.path().join("client.toml");
+    let register = |name: &str, check: Vec<String>, dry_run: bool| {
+        crate::register_in(
+            &path,
+            crate::Register {
+                repo: name.into(),
+                path: Some(f.source.clone()),
+                github: None,
+                max_bytes: None,
+                source_root: None,
+                dry_run,
+                check,
+            },
+            f.root.path(),
+        )
+    };
+    register("custom", vec!["true".into()], true)?;
+    assert!(!path.exists());
+    assert!(register("missing-check", vec![], false).is_err());
+    register("custom", vec!["true".into()], false)?;
+    let first = fs::read(&path)?;
+    register("custom", vec!["true".into()], false)?;
+    assert_eq!(first, fs::read(path)?);
+    assert!(f.cli(&["doctor", "--all"])?.1);
+    assert!(
+        f.cli(&["ensure-runner", "--repo", "example", "--dry-run"])?
+            .1
+    );
+    Ok(())
+}
+
+#[test]
+fn symlink_and_hardlinked_artifacts_cannot_be_sealed() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let dir = f.data.join("jobs/45/out");
+    fs::create_dir_all(&dir)?;
+    let file = f.root.path().join("other");
+    fs::write(&file, "other")?;
+    fs::write(dir.join("web.tar"), b"data")?;
+    let spec = app_artifacts();
+    std::os::unix::fs::symlink(&file, dir.join("app"))?;
+    assert!(runner::seal(&f.data, 45, owner(), &runner::PriorSeal::default(), &spec).is_err());
+    fs::remove_file(dir.join("app"))?;
+    fs::hard_link(&file, dir.join("app"))?;
+    assert!(runner::seal(&f.data, 45, owner(), &runner::PriorSeal::default(), &spec).is_err());
+    Ok(())
+}
+
+#[test]
+fn compute_lease_is_held_and_rejects_non_ci_grants() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir()?;
+    let fd = File::open(dir.path())?;
+    let socket = PathBuf::from(format!("/proc/self/fd/{}/broker.sock", fd.as_raw_fd()));
+    let listener = UnixListener::bind(&socket)?;
+    let server = std::thread::spawn(move || -> Result<()> {
+        for role in ["ci", "agent_build"] {
+            let (mut peer, _) = listener.accept()?;
+            let mut line = String::new();
+            BufReader::new(&peer).read_line(&mut line)?;
+            let req: Value = serde_json::from_str(&line)?;
+            assert_eq!(req["op"], "acquire");
+            assert_eq!(req["label"], "local-ci/service");
+            writeln!(
+                peer,
+                "{}",
+                json!({"granted_threads":1,"granted_memory_mib":1024,"role":role,"throttled":false})
+            )?;
+            assert_eq!(peer.read(&mut [0; 1])?, 0);
+        }
+        Ok(())
+    });
+    let (lease, jobs) = runner::grant(&socket, "service", Some(2), Some(2048))?;
+    assert_eq!(jobs, 1);
+    assert!(!server.is_finished());
+    drop(lease);
+    assert!(runner::grant(&socket, "service", Some(2), Some(2048)).is_err());
+    server.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
+fn descendant_during_execution_keeps_first_evidence_but_only_latest_can_promote() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let old = f.claim("main")?;
+    let query = f.query("main")?;
+    f.engine.run_job(&old, |_| {
+        let tip = vcs::rev(&f.source, "topic")?;
+        vcs::git(&f.source, &["update-ref", MAIN, &tip])?;
+        f.advance()?;
+        let new = f.client.submit(f.query("main")?, false)?;
+        assert_eq!(new.state, State::Queued);
+        Ok(())
+    })?;
+    assert!(f.engine.path(&old).exists());
+    assert_eq!(f.client.lookup(&query)?.unwrap().job.state, State::Passed);
+    assert_eq!(f.status()?["sha"], vcs::rev(&f.source, MAIN)?);
+    assert_eq!(f.status()?["state"], "queued");
+    let new = f.engine.claim(&f.name)?.unwrap();
+    f.engine
+        .run_job(&new, |_| Err(anyhow!("worker terminated")))?;
+    assert_eq!(f.status()?["state"], "failed");
+    assert!(!f.data.join("jobs/2/src").exists());
+    Ok(())
+}
+
+#[test]
+fn dirty_checkout_cannot_run_and_no_host_environment_is_inherited() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let job = f.claim("main")?;
+    f.engine.run_job(&job, |job_id| {
+        let dir = f.data.join("jobs").join(job_id.to_string());
+        let mut req: runner::Request = read_json(&dir.join("request.json"))?;
+        fs::write(dir.join("src/content"), b"tampered")?;
+        assert!(runner::execute(&dir, &req, 1).is_err());
+        fs::write(dir.join("src/content"), b"v2")?;
+        req.steps = vec![vec![
+            "/usr/bin/bash".into(),
+            "-c".into(),
+            r#"test "$LOCAL_CI_NO_CHECK_CACHE" = 1 && test "$CI" = true && test "$CARGO_BUILD_JOBS" = 1 && test -z "${SSH_AUTH_SOCK+x}${DEPLOY_TOKEN+x}${SECRET_KEY+x}""#.into(),
+        ]];
+        runner::execute(&dir, &req, 1)
+    })?;
+    assert_eq!(f.status()?["state"], "passed");
+    Ok(())
+}
+
+#[test]
+fn two_queued_main_pushes_both_run_full_and_retain_distinct_signed_evidence() -> Result<()> {
+    let f = Fixture::new("cli-tool")?;
+    let first = f.query("main")?;
+    f.bootstrap()?;
+    let a = f.client.submit(first.clone(), false)?;
+    let tip = vcs::rev(&f.source, "topic")?;
+    vcs::git(&f.source, &["update-ref", MAIN, &tip])?;
+    let second = f.query("main")?;
+    f.advance()?;
+    let b = f.client.submit(second.clone(), false)?;
+    assert_ne!(a.identity.run_id, b.identity.run_id);
+    assert_eq!(a.identity.revision.tree, b.identity.revision.tree);
+    assert_eq!(b.identity.revision.prior_sha, a.identity.revision.sha);
+    for expected in [&a, &b] {
+        let job = f.engine.claim(&f.name)?.unwrap();
+        assert_eq!(job.job_id, expected.job_id);
+        f.engine.run_job(&job, |number| {
+            let dir = f.data.join("jobs").join(number.to_string());
+            let req: runner::Request = read_json(&dir.join("request.json"))?;
+            for reference in ["HEAD", MAIN, "refs/remotes/origin/main"] {
+                assert_eq!(
+                    vcs::rev(&dir.join("src"), reference)?,
+                    expected.identity.revision.sha
+                );
+            }
+            assert!(req
+                .steps
+                .iter()
+                .any(|s| s == &["./scripts/check-all.sh", "--full"]));
+            assert!(req
+                .steps
+                .iter()
+                .any(|s| s.starts_with(&["cargo".into(), "clippy".into()])));
+            assert!(req.steps.iter().any(|s| s.starts_with(&[
+                "cargo".into(),
+                "build".into(),
+                "--release".into()
+            ])));
+            Ok(())
+        })?;
+        let latest = f.status()?;
+        assert_eq!(latest["sha"], tip);
+        assert_eq!(latest["ok"], expected.job_id == b.job_id);
+    }
+    let reopened = f.reopen()?;
+    for (query, expected) in [(&first, &a), (&second, &b)] {
+        let proof = reopened.lookup(query)?.unwrap();
+        assert_eq!(proof.job.state, State::Passed);
+        proof
+            .receipt
+            .unwrap()
+            .verify(key().public_key().as_ref(), &expected.identity, false)?;
+        assert_eq!(
+            f.cli(&[
+                "status",
+                "--repo",
+                &f.name,
+                "--sha",
+                query.sha.as_deref().unwrap()
+            ])?
+            .0["run_id"],
+            expected.identity.run_id
+        );
+    }
+    assert!(reopened.claim(&f.name)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn disjoint_repositories_run_concurrently_with_private_targets() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let mut cfg = f.engine.registry.clone();
+    let mut other = cfg.repo("example")?.clone();
+    other.path = f.root.path().join("second");
+    source(&other.path)?;
+    cfg.repos.insert("second".into(), other);
+    let engine = Engine::open(&f.data, cfg, key(), None, owner(), "engine".into())?;
+    let q = f.query("main")?;
+    let another = Selector {
+        repo: "second".into(),
+        ..q.clone()
+    };
+    f.publish(&engine, &q, true)?;
+    f.publish(&engine, &another, true)?;
+    engine.submit(q.clone(), false)?;
+    engine.submit(another.clone(), false)?;
+    let a = engine.claim("example")?.unwrap();
+    let b = engine.claim("second")?.unwrap();
+    assert!(engine.claim("example")?.is_none());
+    let barrier = std::sync::Barrier::new(2);
+    let run = |job: &Job, other: &Job| -> Result<()> {
+        engine.run_job(job, |number| {
+            let request = |n: u64| -> Result<runner::Request> {
+                read_json(&f.data.join("jobs").join(n.to_string()).join("request.json"))
+            };
+            let req = request(number)?;
+            barrier.wait();
+            let peer = request(other.job_id)?;
+            ensure!(
+                peer.target.is_dir() && req.target.is_dir() && peer.target != req.target,
+                "missing distinct concurrent targets"
+            );
+            let job_dir = f.data.join("jobs").join(number.to_string());
+            let mut isolated = runner::sandbox(&f.data, &job_dir, &req.target, false, None)?;
+            let argv: Vec<std::ffi::OsString> =
+                isolated.get_args().map(|a| a.to_os_string()).collect();
+            let targets_root = req
+                .target
+                .parent()
+                .and_then(Path::parent)
+                .context("missing targets root")?;
+            let canonical = runner::SandboxPaths::canonical();
+            assert_eq!(isolated.get_program(), "/usr/bin/bwrap");
+            assert!(argv
+                .windows(2)
+                .any(|w| { w[0] == "--tmpfs" && w[1] == targets_root.as_os_str() }));
+            assert!(argv.windows(3).any(|w| {
+                w[0] == "--bind"
+                    && w[1] == req.target.as_os_str()
+                    && w[2] == canonical.target.as_os_str()
+            }));
+            assert!(!argv.iter().any(|a| a == peer.target.as_os_str()));
+            if Path::new("/usr/bin/bwrap").is_file()
+                && Path::new("/proc/sys/kernel/overflowuid").is_file()
+            {
+                let output = isolated
+                    .args([
+                        "/usr/bin/bash",
+                        "-euc",
+                        r#"test -d "$1" && test ! -e "$2" && cat /dev/null && touch "$1/private""#,
+                        "sandbox",
+                    ])
+                    .arg(&canonical.target)
+                    .arg(&peer.target)
+                    .output()?;
+                ensure!(
+                    output.status.success(),
+                    "target not isolated: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(req.target.join("private").is_file());
+            }
+            runner::execute(&job_dir, &req, 1)
+        })
+    };
+    std::thread::scope(|s| -> Result<()> {
+        let first = s.spawn(|| run(&a, &b));
+        run(&b, &a)?;
+        first.join().unwrap()?;
+        Ok(())
+    })?;
+    for query in [q, another] {
+        let proof = engine.lookup(&query)?.unwrap();
+        assert_eq!(proof.job.state, State::Passed, "{}", proof.job.reason);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_review_is_superseded_when_the_branch_advances() -> Result<()> {
+    let f = Fixture::new("service")?;
+    let mut query = f.query("topic")?;
+    let old = f.client.submit(query.clone(), false)?;
+    let changed = vcs::rev(&f.source, "main")?;
+    vcs::git(&f.source, &["update-ref", "refs/heads/topic", &changed])?;
+    query.sha = Some(changed);
+    let latest = f.client.submit(query, false)?;
+    assert_eq!(f.engine.claim(&f.name)?.unwrap().job_id, latest.job_id);
+    assert!(!f.engine.path(&old).exists());
+    Ok(())
+}
+
+#[test]
+fn historical_publish_pass_cannot_deploy_after_new_main() -> Result<()> {
+    let f = Fixture::new("web-site")?;
+    let job = f.claim("main")?;
+    complete_publish(&f, &job)?;
+    let old = f.query("main")?;
+    let tip = vcs::rev(&f.source, "topic")?;
+    vcs::git(&f.source, &["update-ref", MAIN, &tip])?;
+    f.advance()?;
+    f.client.submit(f.query("main")?, false)?;
+    assert_eq!(f.client.lookup(&old)?.unwrap().job.state, State::Passed);
+    assert!(f
+        .cli(&[
+            "deploy",
+            "--repo",
+            "web-site",
+            "--sha",
+            old.sha.as_deref().unwrap(),
+            "--production",
+            "--dry-run"
+        ])
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn two_landed_worker_executions_finish_in_order_and_both_signatures_verify() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let first = f.query("main")?;
+    f.bootstrap()?;
+    let a = f.client.submit(first.clone(), false)?;
+    let tip = vcs::rev(&f.source, "topic")?;
+    vcs::git(&f.source, &["update-ref", MAIN, &tip])?;
+    let second = f.query("main")?;
+    f.advance()?;
+    let b = f.client.submit(second.clone(), false)?;
+    let mut completed = Vec::new();
+    for expected in [&a, &b] {
+        let job = f.engine.claim(&f.name)?.unwrap();
+        assert!(f.engine.claim(&f.name)?.is_none());
+        assert_eq!(job.job_id, expected.job_id);
+        f.engine.run_job(&job, |job_id| {
+            let dir = f.data.join("jobs").join(job_id.to_string());
+            let request: runner::Request = read_json(&dir.join("request.json"))?;
+            runner::execute(&dir, &request, 1)?;
+            completed.push(request.identity.revision.sha);
+            Ok(())
+        })?;
+    }
+    assert_eq!(
+        completed,
+        [
+            a.identity.revision.sha.clone(),
+            b.identity.revision.sha.clone()
+        ]
+    );
+    for (query, expected) in [(&first, &a), (&second, &b)] {
+        let proof = f.client.lookup(query)?.unwrap();
+        assert_eq!(proof.job.state, State::Passed);
+        proof
+            .receipt
+            .unwrap()
+            .verify(key().public_key().as_ref(), &expected.identity, false)?;
+    }
+    assert_eq!(f.status()?["run_id"], b.identity.run_id);
+    assert_eq!(f.client.submit(second, false)?.job_id, b.job_id);
+    assert!(f.engine.claim(&f.name)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn two_app_jobs_retain_separate_sealed_bytes_and_only_latest_matches_verifier() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let first = f.query("main")?;
+    f.bootstrap()?;
+    let first_job = f.client.submit(first.clone(), false)?;
+    let tip = vcs::rev(&f.source, "topic")?;
+    vcs::git(&f.source, &["update-ref", MAIN, &tip])?;
+    let second = f.query("main")?;
+    f.advance()?;
+    let second_job = f.client.submit(second.clone(), false)?;
+    for expected in [&first_job, &second_job] {
+        let job = f.engine.claim(&f.name)?.unwrap();
+        assert_eq!(job.job_id, expected.job_id);
+        f.engine.run_job(&job, |id| {
+            let out = f.data.join("jobs").join(id.to_string()).join("out");
+            fs::write(out.join("app"), format!("synthetic executable for {id}"))?;
+            fs::write(out.join("web.tar"), format!("synthetic web bytes for {id}"))?;
+            Ok(())
+        })?;
+        assert_eq!(frame(&f, STATUS)?["ok"], job.job_id == second_job.job_id);
+    }
+    let latest = frame(&f, LOOKUP)?;
+    assert_eq!(latest["job"]["job_id"], second_job.job_id);
+    assert_eq!(latest["receipt"]["payload"]["sha"], tip);
+    for (query, job) in [(&first, &first_job), (&second, &second_job)] {
+        let proof = f.client.lookup(query)?.unwrap();
+        let signed = proof.receipt.unwrap();
+        signed.verify(key().public_key().as_ref(), &job.identity, true)?;
+        let sealed = f
+            .data
+            .join("jobs")
+            .join(job.job_id.to_string())
+            .join("sealed");
+        assert_eq!(
+            signed.payload.rust_sha256,
+            Some(hash_file(&sealed.join("app"))?)
+        );
+        assert_eq!(
+            signed.payload.web_sha256,
+            Some(hash_file(&sealed.join("web.tar"))?)
+        );
+    }
+    Ok(())
+}
+
+fn complete_publish(f: &Fixture, job: &Job) -> Result<()> {
+    f.engine.run_job(job, |id| {
+        let src = f.data.join("jobs").join(id.to_string()).join("src");
+        for dir in ["dist", "migrations"] {
+            fs::create_dir_all(src.join(dir))?;
+        }
+        fs::write(src.join("dist/index.html"), b"fixture")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn production_requires_matching_prior_and_the_sealed_files() -> Result<()> {
+    let f = Fixture::new("web-site")?;
+    let job = f.claim("main")?;
+    complete_publish(&f, &job)?;
+    assert!(f
+        .cli(&[
+            "deploy",
+            "--repo",
+            "web-site",
+            "--production",
+            "--dry-run",
+            "--prior-sha",
+            &"a".repeat(40)
+        ])
+        .is_err());
+    let dir = f.data.join("jobs/1/sealed/dist");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
+    fs::remove_file(dir.join("index.html"))?;
+    assert!(f
+        .cli(&["deploy", "--repo", "web-site", "--production", "--dry-run"])
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn delayed_landing_runs_before_current_tip_and_never_promotes() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let [first, last] = missed_landings(&f)?;
+    f.publish(&f.engine, &first, false)?;
+    assert!(f.status().is_err());
+    f.publish(&f.engine, &last, false)?;
+    let a = f.client.submit(first.clone(), false)?;
+    let b = f.client.submit(last.clone(), false)?;
+    assert_eq!(a.identity.revision.prior_sha, first.prior_sha.unwrap());
+    assert_eq!(b.identity.revision.prior_sha, a.identity.revision.sha);
+    assert_eq!(f.engine.claim(&f.name)?.unwrap().job_id, a.job_id);
+    f.engine.run_job(&a, |id| {
+        let dir = f.data.join("jobs").join(id.to_string());
+        runner::execute(&dir, &read_json(&dir.join("request.json"))?, 1)
+    })?;
+    assert_eq!(f.engine.read_receipt(&a)?.payload.verdict, Verdict::Passed);
+    assert_eq!(f.status()?["sha"], last.sha.unwrap());
+    assert_eq!(f.status()?["ok"], false);
+    assert_eq!(f.engine.claim(&f.name)?.unwrap().job_id, b.job_id);
+    Ok(())
+}
+
+#[test]
+fn signed_failure_survives_retry_and_reopen() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let first = f.claim("main")?;
+    f.engine.finish(&first, Err(anyhow!("checker exited 17")))?;
+    let original = fs::read(f.engine.path(&first))?;
+    let query = f.query("main")?;
+    let retry = f.client.submit(query.clone(), true)?;
+    let second = f.engine.claim(&f.name)?.unwrap();
+    assert_eq!(second.job_id, retry.job_id);
+    f.engine.finish(&second, Ok(None))?;
+    let reopened = f.reopen()?;
+    assert_eq!(
+        reopened.read_receipt(&first)?.payload.verdict,
+        Verdict::Failed
+    );
+    assert_eq!(fs::read(reopened.path(&first))?, original);
+    let ledger: Ledger = read_json(&f.data.join("ledger.json"))?;
+    assert_eq!(ledger.jobs[0].state, State::Failed);
+    assert_eq!(ledger.jobs[0].reason, "checker exited 17");
+    let current = reopened.lookup(&query)?.unwrap();
+    assert_eq!(current.job.job_id, second.job_id);
+    assert_eq!(current.receipt.unwrap().payload.verdict, Verdict::Passed);
+    assert!(reopened.claim(&f.name)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn retry_preserves_failed_job_record_while_replacement_is_queued() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let first = f.claim("main")?;
+    f.engine.finish(&first, Err(anyhow!("step failed")))?;
+    f.client.submit(f.query("main")?, true)?;
+    let ledger: Ledger = read_json(&f.data.join("ledger.json"))?;
+    assert_eq!(ledger.jobs[0].reason, "step failed");
+    assert_eq!(ledger.jobs[0].state, State::Failed);
+    Ok(())
+}
+
+#[test]
+fn restart_recovers_signed_failure_before_ledger_commit() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let job = f.claim("main")?;
+    let path = f.data.join("ledger.json");
+    let pending = fs::read(&path)?;
+    f.engine.finish(&job, Err(anyhow!("compile failed")))?;
+    atomic(&path, &pending, 0o600)?;
+    let reopened = f.reopen()?;
+    let proof = reopened.lookup(&f.query("main")?)?.unwrap();
+    assert_eq!(proof.job.reason, "compile failed");
+    assert_eq!(proof.receipt.unwrap().payload.verdict, Verdict::Failed);
+    Ok(())
+}
+
+#[test]
+fn restart_cleans_superseded_running_review_once() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let first = f.claim("topic")?;
+    let repo = f.engine.registry.repo(&f.name)?;
+    let (dir, lease) = runner::stage(
+        &f.data,
+        first.job_id,
+        &first.identity,
+        repo,
+        owner(),
+        runner::PriorSeal::default(),
+        None,
+    )?;
+    vcs::git(&f.source, &["update-ref", "refs/heads/topic", MAIN])?;
+    let next = f.client.submit(f.query("topic")?, false)?;
+    assert!(dir.join("src").exists() && dir.join("out").exists());
+    drop(lease);
+    f.reopen()?;
+    assert!(!dir.join("src").exists() && !dir.join("out").exists());
+    assert!(dir.join("request.json").is_file());
+    let again = f.reopen()?;
+    assert_eq!(again.claim(&f.name)?.unwrap().job_id, next.job_id);
+    assert!(!again.path(&first).exists());
+    Ok(())
+}
+
+#[test]
+fn vcs_dry_run_cannot_create_a_mirror_bundle_or_restore() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let mirror = vcs::mirror_path(&f.data, &f.name);
+    let dry = |action: &str, dest: &Path| {
+        f.cli(&[
+            "vcs",
+            action,
+            "--repo",
+            "example",
+            "--dry-run",
+            "--output",
+            dest.to_str().unwrap(),
+        ])
+    };
+    let mirror_result = dry("mirror", &mirror);
+    let created = mirror.exists();
+    f.engine.sync(&f.name)?;
+    let bundle = f.root.path().join("backup.bundle");
+    let restored = f.root.path().join("restored.git");
+    let bundle_result = dry("bundle", &bundle);
+    let restore_result = dry("restore", &restored);
+    assert_eq!([created, bundle.exists(), restored.exists()], [false; 3]);
+    for result in [mirror_result, bundle_result, restore_result] {
+        assert!(result.unwrap_err().to_string().contains("--dry-run"));
+    }
+    Ok(())
+}
+
+#[test]
+fn review_job_omits_full_gate_env() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let job = f.claim("topic")?;
+    let repo = f.engine.registry.repo(&f.name)?;
+    let (dir, _lease) = runner::stage(
+        &f.data,
+        job.job_id,
+        &job.identity,
+        repo,
+        owner(),
+        runner::PriorSeal::default(),
+        None,
+    )?;
+    let mut request: runner::Request = read_json(&dir.join("request.json"))?;
+    request.steps = vec![vec![
+        "bash".into(),
+        "-ec".into(),
+        r#"test "$CI" = true && test -z "${LOCAL_CI_FULL_GATE+x}""#.into(),
+    ]];
+    runner::execute(&dir, &request, 1)?;
+    Ok(())
+}
+
+#[test]
+fn registration_rejects_checkout_outside_source_root_before_writing_config() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let allowed_root = f.root.path().join("allowed-code");
+    fs::create_dir_all(&allowed_root)?;
+    let config = f.root.path().join("unreachable.toml");
+    let result = crate::register_in(
+        &config,
+        crate::Register {
+            repo: "test-private".into(),
+            path: Some(f.source.clone()),
+            github: None,
+            max_bytes: None,
+            source_root: None,
+            dry_run: false,
+            check: vec!["true".into()],
+        },
+        &allowed_root,
+    );
+    assert!(!config.exists());
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains(&allowed_root.display().to_string()));
+    Ok(())
+}
+
+#[test]
+fn isolated_worker_copies_offline_sources_without_shared_writes() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let seeds = f.data.join("cache/dependencies");
+    fs::write(seeds.join("cargo/credentials.toml"), "excluded fixture")?;
+    fs::create_dir(seeds.join("cargo/target"))?;
+    let job = f.claim("topic")?;
+    let repo = f.engine.registry.repo(&f.name)?;
+    let (dir, _lease) = runner::stage(
+        &f.data,
+        job.job_id,
+        &job.identity,
+        repo,
+        owner(),
+        runner::PriorSeal::default(),
+        None,
+    )?;
+    let mut request: runner::Request = read_json(&dir.join("request.json"))?;
+    request.steps = vec![vec![
+        "bash".into(),
+        "-ec".into(),
+        r#"
+        test "$CARGO_NET_OFFLINE" = true
+        test "$CARGO_HOME" = "$(dirname "$PWD")/out/cargo-home"
+        test ! -e "$CARGO_HOME/credentials.toml"
+        test ! -e "$CARGO_HOME/target"
+        test "$(cat "$CARGO_HOME/registry/cache/package")" = seed
+        test "$(cat "$CARGO_HOME/registry/index/package")" = seed
+        test "$(cat ../out/pnpm/v10/files/package)" = seed
+        echo changed > "$CARGO_HOME/registry/cache/package"
+        echo changed > ../out/pnpm/v10/files/package
+    "#
+        .into(),
+    ]];
+    runner::execute(&dir, &request, 1)?;
+    for file in ["cargo/registry/cache/package", "pnpm/v10/files/package"] {
+        assert_eq!(fs::read_to_string(seeds.join(file))?, "seed");
+    }
+    Ok(())
+}
+
+fn missed_landings(f: &Fixture) -> Result<[Selector; 2]> {
+    let previous = f.claim("main")?;
+    f.engine.finish(&previous, Ok(None))?;
+    vcs::git(&f.source, &["update-ref", MAIN, "topic"])?;
+    let mut first = f.query("main")?;
+    first.prior_sha = Some(previous.identity.revision.sha);
+    vcs::git(&f.source, &["update-ref", MAIN, "next"])?;
+    let mut last = f.query("main")?;
+    last.prior_sha = first.sha.clone();
+    Ok([first, last])
+}
+
+#[test]
+fn two_missed_landings_replay_on_restart_without_a_new_submission() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let pair = missed_landings(&f)?;
+    for query in &pair {
+        f.publish(&f.engine, query, false)?;
+    }
+    f.engine.sync(&f.name)?;
+    let engine = f.reopen()?;
+    for query in &pair {
+        let job = engine.claim(&f.name)?.context("lost a landed revision")?;
+        assert_eq!(job.identity.revision.sha, *query.sha.as_ref().unwrap());
+        assert_eq!(
+            job.identity.revision.prior_sha,
+            *query.prior_sha.as_ref().unwrap()
+        );
+        engine.run_job(&job, |id| {
+            let dir = f.data.join("jobs").join(id.to_string());
+            runner::execute(&dir, &read_json(&dir.join("request.json"))?, 1)
+        })?;
+        let proof = engine.lookup(query)?.unwrap();
+        assert_eq!(proof.job.state, State::Passed, "{}", proof.job.reason);
+        proof
+            .receipt
+            .unwrap()
+            .verify(key().public_key().as_ref(), &job.identity, false)?;
+        assert_eq!(engine.status(&f.name)?["ok"], query.sha == pair[1].sha);
+    }
+    assert!(f.reopen()?.claim(&f.name)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn two_missed_landings_tip_submission_uses_exact_prior() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let [first, last] = missed_landings(&f)?;
+    assert!(f.publish(&f.engine, &last, false).is_err());
+    assert!(f.client.submit(last.clone(), false).is_err());
+    f.publish(&f.engine, &first, false)?;
+    f.publish(&f.engine, &last, false)?;
+    let b = f.client.submit(last.clone(), false)?;
+    assert_eq!(b.identity.revision.prior_sha, first.sha.clone().unwrap());
+    let a = f.engine.claim(&f.name)?.unwrap();
+    assert_eq!(a.identity.revision.sha, first.sha.unwrap());
+    assert_ne!(a.job_id, b.job_id);
+    assert_eq!(f.client.submit(last, false)?.job_id, b.job_id);
+    Ok(())
+}
+
+#[test]
+fn two_missed_landings_omitted_prior_cannot_skip_middle_revision() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let [first, last] = missed_landings(&f)?;
+    assert!(f.client.submit(f.query("main")?, false).is_err());
+    f.publish(&f.engine, &first, false)?;
+    f.publish(&f.engine, &last, false)?;
+    let b = f.client.submit(f.query("main")?, false)?;
+    assert_eq!(b.identity.revision.prior_sha, first.sha.unwrap());
+    Ok(())
+}
+
+#[test]
+fn ordinary_submit_cannot_invent_unpublished_landing_history() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let mut target = f.query("main")?;
+    target.prior_sha = Some(vcs::rev(&f.source, "main^")?);
+    assert!(f.client.submit(target, false).is_err());
+    assert!(f.engine.claim(&f.name)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn publisher_frames_require_strict_pair_fields() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let request = json!({"op":"record_landing","repo":f.name,"before":vcs::rev(&f.source, "main^")?, "after":vcs::rev(&f.source, MAIN)?});
+    let message: Message = serde_json::from_value(request.clone())?;
+    assert_eq!(serde_json::to_value(message)?, request);
+    for field in ["git_ref", "uid", "job_id", "scope"] {
+        let mut invalid = request.clone();
+        invalid[field] = json!("spoofed");
+        assert!(serde_json::from_value::<Message>(invalid).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn only_publisher_can_pin_main_and_replay_ack_after_restart() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let main = f.query("main")?;
+    let mut request =
+        json!({"repo":f.name,"before":vcs::rev(&f.source, "main^")?, "after":main.sha});
+    for op in ["bootstrap_main", "record_landing"] {
+        request["op"] = json!(op);
+        if owner() != 0 {
+            assert_eq!(
+                frame(&f, &request.to_string())?["error"],
+                "landing publication requires root"
+            );
+        }
+        let unprivileged = ipc::dispatch(
+            &f.engine,
+            1000,
+            1000,
+            serde_json::from_value(request.clone())?,
+        );
+        assert!(unprivileged.is_err());
+    }
+    assert!(f.publish(&f.engine, &main, false).is_err());
+    assert!(f.engine.claim(&f.name)?.is_none());
+    let [first, last] = missed_landings(&f)?;
+    assert!(f.publish(&f.engine, &last, true).is_err());
+    let ack = f.publish(&f.engine, &first, false)?;
+    let tip = f.publish(&f.engine, &last, false)?;
+    let reopened = f.reopen()?;
+    assert_eq!(f.publish(&reopened, &first, false)?, ack);
+    assert_eq!(f.publish(&reopened, &last, false)?, tip);
+    assert!(reopened.submit(first.clone(), true).is_err());
+    let mut wrong = last.clone();
+    wrong.prior_sha = main.sha;
+    assert!(f.publish(&reopened, &wrong, false).is_err());
+    assert!(reopened.submit(wrong, false).is_err());
+    let ledger: Ledger = read_json(&f.data.join("ledger.json"))?;
+    assert_eq!((ledger.landings.len(), ledger.jobs.len()), (3, 3));
+    assert_eq!(ledger.landings[1].after, ledger.landings[2].before);
+    assert_eq!(ledger.landings[2].job_id, tip["job_id"]);
+    Ok(())
+}
+
+#[test]
+fn journal_rejects_non_main_history_and_preserves_one_multi_commit_push() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let p = f.query("main")?;
+    let mut topic = f.query("topic")?;
+    topic.prior_sha = p.sha.clone();
+    assert!(f.publish(&f.engine, &topic, true).is_err());
+    f.bootstrap()?;
+    assert!(f.publish(&f.engine, &topic, false).is_err());
+    let mut divergent = f.query("diverged")?;
+    divergent.prior_sha = p.sha.clone();
+    assert!(f.publish(&f.engine, &divergent, false).is_err());
+    vcs::git(&f.source, &["update-ref", MAIN, "next"])?;
+    let mut last = f.query("main")?;
+    last.prior_sha = p.sha;
+    f.publish(&f.engine, &last, false)?;
+    let ledger: Ledger = read_json(&f.data.join("ledger.json"))?;
+    assert_eq!(ledger.jobs.len(), 2);
+    assert_eq!(
+        ledger.jobs[1].identity.revision.prior_sha,
+        last.prior_sha.unwrap()
+    );
+    assert!(f.publish(&f.engine, &topic, false).is_err());
+    Ok(())
+}
+
+#[test]
+fn signed_evidence_files_cannot_be_replaced_even_with_stale_running_ledger() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let job = f.claim("main")?;
+    let receipt = Receipt::issue(&key(), &job.identity, Verdict::Failed, None, false)?;
+    let path = f.engine.path(&job);
+    publish_evidence(&path.with_extension("reason"), b"original error")?;
+    let bytes = serde_json::to_vec(&receipt)?;
+    publish_evidence(&path, &bytes)?;
+    assert!(f.engine.finish(&job, Ok(None)).is_err());
+    assert!(f.engine.finish(&job, Err(anyhow!("other error"))).is_err());
+    assert_eq!(fs::read(&path)?, bytes);
+    let proof = f.reopen()?.lookup(&f.query("main")?)?.unwrap();
+    assert_eq!(proof.job.reason, "original error");
+    assert_eq!(proof.receipt.unwrap().payload.verdict, Verdict::Failed);
+    Ok(())
+}
+
+#[test]
+fn mirror_dry_run_cannot_prune_an_existing_ref() -> Result<()> {
+    let f = Fixture::new("example")?;
+    f.engine.sync(&f.name)?;
+    let mirror = vcs::mirror_path(&f.data, &f.name);
+    let original = vcs::rev(&mirror, "topic")?;
+    vcs::git(&f.source, &["update-ref", "-d", "refs/heads/topic"])?;
+    assert!(f
+        .cli(&["vcs", "mirror", "--repo", "example", "--dry-run"])
+        .is_err());
+    assert_eq!(vcs::rev(&mirror, "topic")?, original);
+    Ok(())
+}
+
+#[test]
+fn restart_holds_a_gap_in_the_landing_journal() -> Result<()> {
+    let f = Fixture::new("example")?;
+    for q in missed_landings(&f)? {
+        f.publish(&f.engine, &q, false)?;
+    }
+    let path = f.data.join("ledger.json");
+    let mut ledger: Ledger = read_json(&path)?;
+    ledger.landings.remove(1);
+    atomic(&path, &serde_json::to_vec(&ledger)?, 0o600)?;
+    assert!(f.reopen().is_err());
+    Ok(())
+}
+
+#[test]
+fn rewound_source_cannot_retry_a_historical_landing() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let previous = f.query("main")?;
+    for q in missed_landings(&f)? {
+        f.publish(&f.engine, &q, false)?;
+    }
+    vcs::git(
+        &f.source,
+        &["update-ref", MAIN, previous.sha.as_ref().unwrap()],
+    )?;
+    assert!(f.client.submit(previous, true).is_err());
+    assert!(f.status().is_err());
+    Ok(())
+}
+
+#[test]
+fn missing_or_linked_sources_fail_before_worker_commands() -> Result<()> {
+    for linked in [false, true] {
+        let f = Fixture::new("example")?;
+        let job = f.claim("main")?;
+        let seeds = f.data.join("cache/dependencies/cargo/registry");
+        if linked {
+            std::os::unix::fs::symlink(seeds.join("index/package"), seeds.join("cache/link"))?;
+        } else {
+            fs::remove_dir_all(seeds.join("cache"))?;
+        }
+        f.engine.run_job(&job, |id| {
+            let dir = f.data.join("jobs").join(id.to_string());
+            runner::execute(&dir, &read_json(&dir.join("request.json"))?, 1)
+        })?;
+        assert_eq!(f.status()?["state"], "failed");
+        assert!(!f.data.join("jobs/1/out").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn restored_policy_cannot_duplicate_a_landing_after_supersession() -> Result<()> {
+    let f = Fixture::new("example")?;
+    f.bootstrap()?;
+    let changed = Engine::open(
+        &f.data,
+        Registry::read(&f.config)?,
+        key(),
+        None,
+        owner(),
+        "changed".into(),
+    )?;
+    let job = changed.claim(&f.name)?.unwrap();
+    changed.finish(&job, Ok(None))?;
+    let original = f.reopen()?;
+    let query = f.query("main")?;
+    let same = original.submit(query.clone(), false)?;
+    assert_eq!(same.job_id, job.job_id);
+    assert_eq!(same.state, State::Superseded);
+    let retry = original.submit(query, true)?;
+    assert_eq!(retry.identity.run_id, job.identity.run_id);
+    assert_eq!(retry.identity.attempt, 2);
+    assert_eq!(f.reopen()?.claim(&f.name)?.unwrap().job_id, retry.job_id);
+    Ok(())
+}
+
+fn write_stub(path: &Path, body: &str, mode: u32) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, body)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+fn run_gc_child(
+    mode: &str,
+    path_env: Option<&Path>,
+    home: &Path,
+    tmp: &Path,
+    skip_env: Option<&str>,
+    hook_bin: Option<&Path>,
+) -> Result<()> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("TMPDIR", tmp)
+        .env("LOCAL_CI_TEST_SCRATCH_GC_CHILD", mode)
+        .args([
+            "--exact",
+            "engine::tests::watch_scratch_gc_child_probe",
+            "--nocapture",
+        ]);
+    if let Some(p) = path_env {
+        cmd.env("PATH", p);
+    }
+    if let Some(v) = skip_env {
+        cmd.env("LOCAL_CI_SKIP_POST_MERGE_GC", v);
+    }
+    if let Some(h) = hook_bin {
+        cmd.env("LOCAL_CI_POST_GREEN_HOOK", h);
+    }
+    let out = cmd.output()?;
+    assert!(
+        out.status.success(),
+        "child {mode} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn watch_scratch_gc_child_probe() -> Result<()> {
+    let Some(mode) = std::env::var("LOCAL_CI_TEST_SCRATCH_GC_CHILD").ok() else {
+        return Ok(());
+    };
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    assert!(
+        !path_env.split(':').any(|p| p == "/usr/bin" || p == "/bin"),
+        "isolated probe must not expose system bin dirs on PATH: {path_env}"
+    );
+    let f = Fixture::new("example")?;
+    let assert_watch =
+        |args: &[&str], expect_ok: bool, expect_gc: bool, expect_reminder: bool| -> Result<()> {
+            let (out, ok) = f.cli(args)?;
+            assert_eq!(ok, expect_ok, "unexpected watch ok for {mode}: {out}");
+            assert_eq!(
+                out.get("scratch_gc_triggered"),
+                expect_gc.then_some(&json!(true)),
+                "unexpected scratch_gc_triggered for {mode}: {out}"
+            );
+            assert_eq!(
+                out.get("lifecycle_reminder").is_some(),
+                expect_reminder,
+                "unexpected lifecycle_reminder for {mode}: {out}"
+            );
+            if expect_ok {
+                assert_eq!(out["state"], "passed");
+                assert!(out["receipt"]["signature"]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 128));
+            }
+            Ok(())
+        };
+    match mode.as_str() {
+        "negative_paths" => {
+            assert_watch(
+                &["watch", "--repo", "example", "--timeout", "0"],
+                false,
+                false,
+                false,
+            )?;
+            let topic = f.claim("topic")?;
+            f.engine.finish(&topic, Ok(None))?;
+            assert_watch(
+                &[
+                    "watch",
+                    "--repo",
+                    "example",
+                    "--ref",
+                    "refs/heads/topic",
+                    "--timeout",
+                    "0",
+                ],
+                true,
+                false,
+                false,
+            )?;
+            let mut topic_landed = f.query("topic")?;
+            topic_landed.scope = Scope::Landed;
+            assert!(!crate::lifecycle::trigger_post_merge_scratch_gc(
+                &topic_landed
+            ));
+            let mut review_q = f.query("main")?;
+            review_q.scope = Scope::Review;
+            f.client.submit(review_q, false)?;
+            let review_job = f.engine.claim(&f.name)?.context("missing review job")?;
+            f.engine.finish(&review_job, Ok(None))?;
+            assert_watch(
+                &[
+                    "watch",
+                    "--repo",
+                    "example",
+                    "--ref",
+                    MAIN,
+                    "--scope",
+                    "review",
+                    "--timeout",
+                    "0",
+                ],
+                true,
+                false,
+                false,
+            )?;
+            let failed = f.claim("main")?;
+            f.engine
+                .finish(&failed, Err(anyhow!("synthetic failure")))?;
+            assert_watch(
+                &["watch", "--repo", "example", "--timeout", "0"],
+                false,
+                false,
+                false,
+            )?;
+        }
+        "landed_pass_boundary" => {
+            let job = f.claim("main")?;
+            f.engine.finish(&job, Ok(None))?;
+            let (s_out, s_ok) = f.cli(&["status", "--repo", "example"])?;
+            assert!(s_ok && s_out.get("scratch_gc_triggered").is_none());
+            let (r_out, r_ok) = f.cli(&["run", "--repo", "example", "--timeout", "0"])?;
+            assert!(r_ok && r_out.get("scratch_gc_triggered").is_none());
+            let state = f.root.path();
+            assert_eq!(
+                crate::hooks::post(
+                    &json!({"conversationId":"gc-stop","cwd":f.source,"toolCall":{"args":{"CommandLine":"git push origin main"}}}),
+                    state,
+                    &f.config,
+                    &f.client,
+                )?,
+                json!({})
+            );
+            let stop_out = crate::hooks::stop(
+                &json!({"conversationId":"gc-stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true}),
+                state,
+                &f.client,
+                3,
+                std::time::Duration::ZERO,
+            )?;
+            assert!(stop_out.get("scratch_gc_triggered").is_none());
+            assert_watch(
+                &["watch", "--repo", "example", "--timeout", "0"],
+                true,
+                true,
+                false,
+            )?;
+        }
+        "pass_trigger"
+        | "pass_no_trigger"
+        | "pass_trigger_lifecycle"
+        | "pass_no_trigger_lifecycle" => {
+            let job = f.claim("main")?;
+            f.engine.finish(&job, Ok(None))?;
+            let expect_gc = matches!(mode.as_str(), "pass_trigger" | "pass_trigger_lifecycle");
+            let expect_rem = matches!(
+                mode.as_str(),
+                "pass_trigger_lifecycle" | "pass_no_trigger_lifecycle"
+            );
+            assert_watch(
+                &["watch", "--repo", "example", "--timeout", "0"],
+                true,
+                expect_gc,
+                expect_rem,
+            )?;
+        }
+        other => anyhow::bail!("unknown child mode: {other}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn watch_pass_on_main_triggers_non_blocking_scratch_gc() -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    let scratch = tempfile::tempdir()?;
+    let stub_dir = scratch.path().join("bin");
+    let empty_dir = scratch.path().join("empty-bin");
+    let nonexec_dir = scratch.path().join("nonexec-bin");
+    let fail_dir = scratch.path().join("fail-bin");
+    let hang_dir = scratch.path().join("hang-bin");
+    let fake_home = scratch.path().join("home");
+    let tmp = scratch.path().join("tmp");
+    for d in [
+        &stub_dir,
+        &empty_dir,
+        &nonexec_dir,
+        &fail_dir,
+        &hang_dir,
+        &fake_home,
+        &tmp,
+    ] {
+        fs::create_dir_all(d)?;
+    }
+    let log = scratch.path().join("systemctl.log");
+    let fail_log = scratch.path().join("systemctl-fail.log");
+    let hang_log = scratch.path().join("systemctl-hang.log");
+    let expected_args = "--user start --no-block local-ci-scratch-gc.service\n";
+    write_stub(
+        &stub_dir.join("systemctl"),
+        &format!("#!/usr/bin/bash\nprintf '%s\\n' \"$*\" >> {log:?}\nexit 0\n"),
+        0o700,
+    )?;
+    write_stub(
+        &nonexec_dir.join("systemctl"),
+        "#!/usr/bin/bash\nexit 0\n",
+        0o644,
+    )?;
+    write_stub(
+        &fail_dir.join("systemctl"),
+        &format!("#!/usr/bin/bash\nprintf '%s\\n' \"$*\" >> {fail_log:?}\necho err >&2\nexit 1\n"),
+        0o700,
+    )?;
+    write_stub(
+        &hang_dir.join("systemctl"),
+        &format!(
+            "#!/usr/bin/bash\nprintf '%s\\n' \"$*\" >> {hang_log:?}\nexec /usr/bin/sleep 10\n"
+        ),
+        0o700,
+    )?;
+    let post_green_hook = scratch.path().join("post-green-hook");
+    write_stub(
+        &post_green_hook,
+        "#!/usr/bin/bash\nprintf '%s\\n' '{\"reminder\":\"Confirm landing on main\"}'\n",
+        0o700,
+    )?;
+
+    run_gc_child(
+        "landed_pass_boundary",
+        Some(&stub_dir),
+        &fake_home,
+        &tmp,
+        None,
+        None,
+    )?;
+    assert_eq!(fs::read_to_string(&log)?, expected_args);
+    fs::remove_file(&log)?;
+
+    for allow in ["", "0", "false"] {
+        run_gc_child(
+            "pass_trigger",
+            Some(&stub_dir),
+            &fake_home,
+            &tmp,
+            Some(allow),
+            None,
+        )?;
+    }
+    assert_eq!(fs::read_to_string(&log)?.lines().count(), 3);
+    fs::remove_file(&log)?;
+
+    run_gc_child(
+        "pass_trigger_lifecycle",
+        Some(&stub_dir),
+        &fake_home,
+        &tmp,
+        None,
+        Some(&post_green_hook),
+    )?;
+    assert_eq!(fs::read_to_string(&log)?, expected_args);
+    fs::remove_file(&log)?;
+
+    run_gc_child(
+        "negative_paths",
+        Some(&stub_dir),
+        &fake_home,
+        &tmp,
+        None,
+        None,
+    )?;
+    for skip in ["1", "true", "yes", " TRUE "] {
+        run_gc_child(
+            "pass_no_trigger",
+            Some(&stub_dir),
+            &fake_home,
+            &tmp,
+            Some(skip),
+            None,
+        )?;
+    }
+    run_gc_child(
+        "pass_no_trigger_lifecycle",
+        Some(&stub_dir),
+        &fake_home,
+        &tmp,
+        Some("true"),
+        Some(&post_green_hook),
+    )?;
+    assert!(
+        !log.exists(),
+        "stub systemctl unexpectedly invoked on skipped/non-main/failed paths"
+    );
+
+    for missing in [None, Some(empty_dir.as_path()), Some(nonexec_dir.as_path())] {
+        run_gc_child("pass_no_trigger", missing, &fake_home, &tmp, None, None)?;
+    }
+    run_gc_child(
+        "pass_no_trigger",
+        Some(&fail_dir),
+        &fake_home,
+        &tmp,
+        None,
+        None,
+    )?;
+    assert_eq!(fs::read_to_string(&fail_log)?, expected_args);
+    run_gc_child(
+        "pass_no_trigger_lifecycle",
+        Some(&fail_dir),
+        &fake_home,
+        &tmp,
+        None,
+        Some(&post_green_hook),
+    )?;
+
+    let started = Instant::now();
+    run_gc_child(
+        "pass_no_trigger",
+        Some(&hang_dir),
+        &fake_home,
+        &tmp,
+        None,
+        None,
+    )?;
+    assert!(
+        started.elapsed() < Duration::from_secs(7),
+        "timeout did not bound hung systemctl"
+    );
+    assert_eq!(fs::read_to_string(&hang_log)?, expected_args);
+    Ok(())
+}
+
+#[test]
+fn daemon_admits_only_bootstrapped_main_fast_forwards() -> Result<()> {
+    let f = Fixture::new("example")?;
+    assert!(f.engine.admit_main(&f.query("main")?)?.is_none());
+    f.bootstrap()?;
+    let base = vcs::rev(&f.source, MAIN)?;
+    assert!(f.engine.admit_main(&f.query("main")?)?.is_none());
+    vcs::git(&f.source, &["merge", "--ff-only", "topic"])?;
+    let next = vcs::rev(&f.source, MAIN)?;
+    let landing = f
+        .engine
+        .admit_main(&f.query("main")?)?
+        .context("expected auto-admitted fast-forward landing")?;
+    assert_eq!(landing.before, base);
+    assert_eq!(landing.after, next);
+    assert!(f.engine.admit_main(&f.query("main")?)?.is_none());
+    vcs::git(&f.source, &["reset", "--hard", &base])?;
+    assert!(f.engine.admit_main(&f.query("main")?).is_err());
+    Ok(())
+}
+
+fn next_u64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn hex_seed(state: &mut u64, len: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(len);
+    while out.len() < len {
+        let mut v = next_u64(state);
+        for _ in 0..16 {
+            if out.len() == len {
+                break;
+            }
+            out.push(HEX[(v & 0xf) as usize] as char);
+            v >>= 4;
+        }
+    }
+    out
+}
+
+fn extract_bwrap_mounts(cmd: &Command) -> Vec<(String, PathBuf, PathBuf)> {
+    let args: Vec<_> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let mut mounts = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if matches!(args[i].as_str(), "--bind" | "--ro-bind") && i + 2 < args.len() {
+            mounts.push((
+                args[i].clone(),
+                PathBuf::from(&args[i + 1]),
+                PathBuf::from(&args[i + 2]),
+            ));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    mounts
+}
+
+#[test]
+fn property_sandbox_and_env_are_invariant_across_jobs_and_host_paths() -> Result<()> {
+    let repos = ["app", "service", "cli-tool", "web-site", "example"];
+    let scopes = [Scope::Landed, Scope::Review];
+    let canonical = runner::SandboxPaths::canonical();
+    let mut rng = 0x5eed_cafe_1234_9876u64;
+    let extra = BTreeMap::new();
+
+    for case in 0..128 {
+        let job_a = (next_u64(&mut rng) % 900_000) + 10_000;
+        let mut job_b = (next_u64(&mut rng) % 900_000) + 10_000;
+        if job_b == job_a {
+            job_b += 1;
+        }
+        let repo = repos[(next_u64(&mut rng) as usize) % repos.len()];
+        let scope = scopes[(next_u64(&mut rng) as usize) % scopes.len()];
+        let threads = (next_u64(&mut rng) % 16) + 1;
+        let incremental = repo == "app";
+        let target_hash_a = hex_seed(&mut rng, 64);
+        let target_hash_b = hex_seed(&mut rng, 64);
+        let sha = hex_seed(&mut rng, 40);
+        let prior_sha = hex_seed(&mut rng, 40);
+        let tree = hex_seed(&mut rng, 40);
+        let policy_sha256 = hex_seed(&mut rng, 64);
+        let revision = Revision {
+            repo: repo.into(),
+            scope,
+            git_ref: if scope == Scope::Landed {
+                MAIN.into()
+            } else {
+                "refs/heads/topic".into()
+            },
+            tree,
+            sha,
+            prior_sha,
+            policy_sha256,
+        };
+        let with_sccache = (next_u64(&mut rng) & 1) == 1;
+        let mk_inherited = |job_id: u64, target_hash: &str| {
+            let mut env = BTreeMap::<String, std::ffi::OsString>::new();
+            env.insert(
+                "RUSTUP_HOME".into(),
+                "/usr/local/lib/local-ci/tools/rustup".into(),
+            );
+            env.insert(
+                "HOME".into(),
+                format!("/var/lib/local-ci/jobs/{job_id}").into(),
+            );
+            env.insert("TMPDIR".into(), format!("/tmp/host-job-{job_id}").into());
+            env.insert(
+                "CARGO_HOME".into(),
+                format!("/var/lib/local-ci/jobs/{job_id}/out/cargo-home").into(),
+            );
+            env.insert(
+                "CARGO_TARGET_DIR".into(),
+                format!("/var/lib/local-ci/cache/targets/{repo}/{target_hash}").into(),
+            );
+            env.insert(
+                "LOCAL_CI_VERIFY_CACHE".into(),
+                format!("/var/lib/local-ci/cache/targets/{repo}/{target_hash}/verify-cache").into(),
+            );
+            env.insert(
+                "LOCAL_CI_RUST_TEST_CACHE".into(),
+                format!("/var/lib/local-ci/cache/targets/{repo}/{target_hash}/rust-test-cache")
+                    .into(),
+            );
+            if with_sccache {
+                env.insert("SCCACHE_DIR".into(), "/var/cache/local-ci-sccache".into());
+                env.insert("SCCACHE_LOCAL_RW_MODE".into(), "READ_ONLY".into());
+                env.insert("SCCACHE_MAX_FRAME_LENGTH".into(), "536870912".into());
+                env.insert(
+                    "SCCACHE_SERVER_UDS".into(),
+                    format!("/tmp/local-ci-{job_id}-sccache.sock").into(),
+                );
+            }
+            env
+        };
+
+        let env_a = runner::step_env(
+            &canonical,
+            &revision,
+            threads,
+            &mk_inherited(job_a, &target_hash_a),
+            case % 2 == 0,
+            incremental,
+            &extra,
+        );
+        let env_b = runner::step_env(
+            &canonical,
+            &revision,
+            threads,
+            &mk_inherited(job_b, &target_hash_b),
+            case % 2 == 0,
+            incremental,
+            &extra,
+        );
+
+        assert_eq!(
+            env_a, env_b,
+            "case {case}: env drifted across job_a={job_a} vs job_b={job_b} repo={repo}"
+        );
+        assert_eq!(env_a["HOME"], canonical.tmp.as_os_str());
+        assert_eq!(env_a["TMPDIR"], canonical.tmp.as_os_str());
+        assert_eq!(env_a["CARGO_HOME"], canonical.cargo_home.as_os_str());
+        assert_eq!(env_a["CARGO_TARGET_DIR"], canonical.target.as_os_str());
+        assert_eq!(
+            env_a["LOCAL_CI_VERIFY_CACHE"],
+            canonical.target.join("verify-cache").as_os_str()
+        );
+        assert_eq!(
+            env_a["LOCAL_CI_RUST_TEST_CACHE"],
+            canonical.target.join("rust-test-cache").as_os_str()
+        );
+        assert_eq!(env_a["npm_config_cache"], canonical.npm_cache.as_os_str());
+        if with_sccache {
+            assert_eq!(
+                env_a["SCCACHE_SERVER_UDS"],
+                canonical.sccache_uds.as_os_str()
+            );
+        } else {
+            assert!(!env_a.contains_key("SCCACHE_SERVER_UDS"));
+        }
+
+        let job_a_str = job_a.to_string();
+        let job_b_str = job_b.to_string();
+        for (k, v) in &env_a {
+            let val = v.to_string_lossy();
+            assert!(
+                !val.contains("/jobs/")
+                    && !val.contains(&format!("local-ci-{job_a_str}"))
+                    && !val.contains(&format!("local-ci-{job_b_str}"))
+                    && !val.contains(&target_hash_a)
+                    && !val.contains(&target_hash_b)
+                    && !val.contains("/var/lib/local-ci"),
+                "case {case}: env {k}={val} leaked host or per-job identity"
+            );
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("data");
+    let lock_src = root.path().join("lock-src");
+    let lock_src_changed = root.path().join("lock-src-changed");
+    fs::create_dir_all(&lock_src)?;
+    fs::create_dir_all(&lock_src_changed)?;
+    fs::write(
+        lock_src.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname = \"a\"\n",
+    )?;
+    fs::write(
+        lock_src_changed.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname = \"b\"\n",
+    )?;
+    for case in 0..32 {
+        let repo = repos[case % repos.len()];
+        let scope = scopes[case % scopes.len()];
+        let other_scope = if scope == Scope::Landed {
+            Scope::Review
+        } else {
+            Scope::Landed
+        };
+        let rev_a = Revision {
+            repo: repo.into(),
+            scope,
+            git_ref: MAIN.into(),
+            tree: hex_seed(&mut rng, 40),
+            sha: hex_seed(&mut rng, 40),
+            prior_sha: hex_seed(&mut rng, 40),
+            policy_sha256: hex_seed(&mut rng, 64),
+        };
+        let rev_b = Revision {
+            repo: repo.into(),
+            scope,
+            git_ref: MAIN.into(),
+            tree: hex_seed(&mut rng, 40),
+            sha: hex_seed(&mut rng, 40),
+            prior_sha: hex_seed(&mut rng, 40),
+            policy_sha256: hex_seed(&mut rng, 64),
+        };
+        let rev_other_scope = Revision {
+            scope: other_scope,
+            ..rev_a.clone()
+        };
+        assert_eq!(
+            gc::target(&data, &lock_src, &rev_a)?,
+            gc::target(&data, &lock_src, &rev_b)?,
+            "case {case}: gc::target drifted across policy_sha256/sha/tree update"
+        );
+        assert_ne!(
+            gc::target(&data, &lock_src, &rev_a)?,
+            gc::target(&data, &lock_src_changed, &rev_a)?,
+            "case {case}: gc::target must separate distinct Cargo.lock hashes"
+        );
+        assert_ne!(
+            gc::target(&data, &lock_src, &rev_a)?,
+            gc::target(&data, &lock_src, &rev_other_scope)?,
+            "case {case}: gc::target must separate review and landed scopes"
+        );
+    }
+
+    for rel in [
+        "cache/dependencies/cargo/registry/index",
+        "cache/dependencies/cargo/registry/cache",
+        "cache/dependencies/pnpm/v11/files",
+    ] {
+        let dir = data.join(rel);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("blob"), "immutable")?;
+    }
+    fs::write(data.join("cache/dependencies/pnpm/v11/index.db"), "sqlite")?;
+
+    for pnpm in [false, true] {
+        let job_a_dir = data.join("jobs/101");
+        let job_b_dir = data.join("jobs/987654");
+        let target_a = data.join("cache/targets/repo").join("a".repeat(64));
+        let target_b = data.join("cache/targets/repo").join("b".repeat(64));
+        for dir in [&job_a_dir, &job_b_dir] {
+            fs::create_dir_all(dir.join("src"))?;
+            fs::create_dir_all(dir.join("out"))?;
+        }
+        fs::create_dir_all(&target_a)?;
+        fs::create_dir_all(&target_b)?;
+
+        let cmd_a = runner::sandbox(&data, &job_a_dir, &target_a, pnpm, None)?;
+        let cmd_b = runner::sandbox(&data, &job_b_dir, &target_b, pnpm, None)?;
+        let mounts_a = extract_bwrap_mounts(&cmd_a);
+        let mounts_b = extract_bwrap_mounts(&cmd_b);
+
+        let dests_a: Vec<_> = mounts_a.iter().map(|(k, _, d)| (k, d)).collect();
+        let dests_b: Vec<_> = mounts_b.iter().map(|(k, _, d)| (k, d)).collect();
+        assert_eq!(dests_a, dests_b, "bwrap mount destinations drifted");
+        assert!(mounts_a.iter().any(|(k, s, d)| {
+            k == "--bind" && s == &job_a_dir.join("src") && d == &canonical.src
+        }));
+        assert!(mounts_b.iter().any(|(k, s, d)| {
+            k == "--bind" && s == &job_b_dir.join("src") && d == &canonical.src
+        }));
+        assert!(mounts_a
+            .iter()
+            .any(|(k, s, d)| { k == "--bind" && s == &target_a && d == &canonical.target }));
+        assert!(mounts_b
+            .iter()
+            .any(|(k, s, d)| { k == "--bind" && s == &target_b && d == &canonical.target }));
+        assert!(mounts_a.iter().any(|(k, s, d)| {
+            k == "--ro-bind"
+                && s == &data.join("cache/dependencies/cargo/registry/cache")
+                && d == &canonical.cargo_registry_cache
+        }));
+        assert!(
+            fs::read_dir(job_a_dir.join("out/cargo-home/registry/cache"))?
+                .next()
+                .is_none(),
+            "cargo registry cache must be ro-bind mounted, not copied"
+        );
+        if pnpm {
+            assert!(mounts_a.iter().any(|(k, s, d)| {
+                k == "--ro-bind"
+                    && s == &data.join("cache/dependencies/pnpm/v11/files")
+                    && d == &canonical.pnpm.join("v11/files")
+            }));
+            assert!(
+                fs::read_dir(job_a_dir.join("out/pnpm/v11/files"))?
+                    .next()
+                    .is_none(),
+                "pnpm files must be ro-bind mounted, not copied"
+            );
+            assert_eq!(
+                fs::read_to_string(job_a_dir.join("out/pnpm/v11/index.db"))?,
+                "sqlite"
+            );
+        }
+        for dir in [&job_a_dir, &job_b_dir] {
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> {
+    if !Path::new("/usr/bin/bwrap").is_file()
+        || !Path::new("/proc/sys/kernel/overflowuid").is_file()
+    {
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let data = root.path().join("data");
+    let deps = data.join("cache/dependencies");
+    for rel in [
+        "cargo/registry/index",
+        "cargo/registry/cache",
+        "pnpm/v11/files",
+    ] {
+        let dir = deps.join(rel);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("package"), "seed")?;
+    }
+    fs::write(deps.join("cargo/credentials.toml"), "secret")?;
+    fs::write(deps.join("pnpm/v11/index.db"), "seed-db")?;
+
+    let target = data.join("cache/targets/app").join("c".repeat(64));
+    fs::create_dir_all(&target)?;
+
+    let canonical = runner::SandboxPaths::canonical();
+    let rev = Revision {
+        repo: "app".into(),
+        scope: Scope::Landed,
+        git_ref: MAIN.into(),
+        tree: "1".repeat(40),
+        sha: "2".repeat(40),
+        prior_sha: "3".repeat(40),
+        policy_sha256: "4".repeat(64),
+    };
+    let extra = BTreeMap::new();
+
+    let mut observed = Vec::new();
+    for job_id in [11u64, 77u64] {
+        let job_dir = data.join("jobs").join(job_id.to_string());
+        let src = job_dir.join("src");
+        let out = job_dir.join("out");
+        fs::create_dir_all(src.join("dep/src"))?;
+        fs::create_dir_all(src.join("app/src"))?;
+        fs::create_dir_all(&out)?;
+        fs::write(
+            src.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"dep\", \"app\"]\n",
+        )?;
+        fs::write(
+            src.join("dep/Cargo.toml"),
+            "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?;
+        fs::write(src.join("dep/src/lib.rs"), "pub fn val() -> u32 { 42 }\n")?;
+        fs::write(
+            src.join("app/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+        )?;
+        fs::write(
+            src.join("app/src/lib.rs"),
+            "pub fn run() -> u32 { dep::val() }\n",
+        )?;
+
+        let mut inherited = BTreeMap::new();
+        inherited.insert("SCCACHE_DIR".into(), "/var/cache/local-ci-sccache".into());
+        inherited.insert(
+            "SCCACHE_SERVER_UDS".into(),
+            format!("/tmp/local-ci-{job_id}-sccache.sock").into(),
+        );
+        let env = runner::step_env(&canonical, &rev, 2, &inherited, false, true, &extra);
+        let mut cmd = runner::sandbox(&data, &job_dir, &target, true, None)?;
+        cmd.env_clear().envs(&env).args([
+            "/usr/bin/bash",
+            "-ec",
+            r#"
+            mkdir -p "$TMPDIR"
+            cd /tmp/ci/src
+            test ! -e "$CARGO_HOME/credentials.toml"
+            test "$(cat "$CARGO_HOME/registry/cache/package")" = seed
+            test "$(cat "$CARGO_HOME/registry/index/package")" = seed
+            test "$(cat /tmp/ci/out/pnpm/v11/files/package)" = seed
+            ! (echo mutate > "$CARGO_HOME/registry/cache/package" 2>/dev/null)
+            ! (echo mutate > "$CARGO_HOME/registry/index/package" 2>/dev/null)
+            ! (echo mutate > /tmp/ci/out/pnpm/v11/files/package 2>/dev/null)
+            echo job-local > /tmp/ci/out/pnpm/v11/index.db
+            if [ ! -f "$CARGO_HOME/registry/src/persisted.marker" ]; then
+                echo first > "$CARGO_HOME/registry/src/persisted.marker"
+            fi
+            printf '%s\n' "$PWD" "$HOME" "$TMPDIR" "$CARGO_HOME" "$CARGO_TARGET_DIR" "$LOCAL_CI_VERIFY_CACHE" "$LOCAL_CI_RUST_TEST_CACHE" "$SCCACHE_SERVER_UDS" "$npm_config_cache" "$(cat "$CARGO_HOME/registry/src/persisted.marker")"
+            "#,
+        ]);
+        let output = cmd.output()?;
+        ensure!(
+            output.status.success(),
+            "bwrap job {job_id} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        observed.push(String::from_utf8(output.stdout)?);
+        assert!(
+            fs::read_dir(out.join("cargo-home/registry/cache"))?
+                .next()
+                .is_none(),
+            "host cargo cache mountpoint should remain empty"
+        );
+        assert!(
+            fs::read_dir(out.join("pnpm/v11/files"))?.next().is_none(),
+            "host pnpm files mountpoint should remain empty"
+        );
+    }
+
+    assert_eq!(observed[0], observed[1]);
+    assert!(observed[0].ends_with("first\n"));
+    assert_eq!(
+        fs::read_to_string(deps.join("cargo/registry/cache/package"))?,
+        "seed"
+    );
+    assert_eq!(
+        fs::read_to_string(deps.join("pnpm/v11/files/package"))?,
+        "seed"
+    );
+    assert_eq!(
+        fs::read_to_string(deps.join("pnpm/v11/index.db"))?,
+        "seed-db"
+    );
+
+    let live_cargo_cache = Path::new("/var/lib/local-ci/cache/dependencies/cargo/registry/cache");
+    let live_cargo_index = Path::new("/var/lib/local-ci/cache/dependencies/cargo/registry/index");
+    let live_rustup = Path::new("/usr/local/lib/local-ci/tools/rustup");
+    let live_cargo = Path::new("/usr/local/lib/local-ci/tools/bin/cargo");
+    let cfg_if_ver = live_cargo_cache
+        .is_dir()
+        .then(|| {
+            walkdir::WalkDir::new(live_cargo_cache)
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .find_map(|name| {
+                    name.strip_prefix("cfg-if-")
+                        .and_then(|rest| rest.strip_suffix(".crate"))
+                        .map(str::to_owned)
+                })
+        })
+        .flatten();
+
+    if let (Some(ver), true, true, true) = (
+        cfg_if_ver,
+        live_cargo_index.is_dir(),
+        live_rustup.is_dir(),
+        live_cargo.is_file() || Path::new("/usr/bin/cargo").is_file(),
+    ) {
+        let cargo_target = data.join("cache/targets/service").join("d".repeat(64));
+        fs::create_dir_all(&cargo_target)?;
+        let mut cargo_logs = Vec::new();
+        for job_id in [211u64, 977u64] {
+            let job_dir = data.join("jobs").join(job_id.to_string());
+            let src = job_dir.join("src");
+            let out = job_dir.join("out");
+            fs::create_dir_all(src.join("src"))?;
+            fs::create_dir_all(&out)?;
+            fs::write(
+                src.join("Cargo.toml"),
+                format!(
+                    "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncfg-if = \"={ver}\"\n"
+                ),
+            )?;
+            fs::write(
+                src.join("src/lib.rs"),
+                format!(
+                    "pub fn v() -> u32 {{ cfg_if::cfg_if! {{ if #[cfg(unix)] {{ {job_id} }} else {{ 0 }} }} }}\n"
+                ),
+            )?;
+
+            let mut inherited = BTreeMap::new();
+            inherited.insert("RUSTUP_HOME".into(), live_rustup.as_os_str().to_owned());
+            let env = runner::step_env(&canonical, &rev, 2, &inherited, false, false, &extra);
+            let mut cmd = runner::sandbox(
+                Path::new("/var/lib/local-ci"),
+                &job_dir,
+                &cargo_target,
+                false,
+                None,
+            )?;
+            cmd.env_clear().envs(&env).args([
+                "/usr/bin/bash",
+                "-ec",
+                "mkdir -p \"$TMPDIR\" && cd /tmp/ci/src && cargo build --offline -v",
+            ]);
+            let output = cmd.output()?;
+            ensure!(
+                output.status.success(),
+                "cargo bwrap job {job_id} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            cargo_logs.push(String::from_utf8(output.stderr)?);
+        }
+        assert!(
+            cargo_logs[0].contains(&format!("Compiling cfg-if v{ver}")),
+            "expected cold compile of cfg-if in first job:\n{}",
+            cargo_logs[0]
+        );
+        assert!(
+            cargo_logs[1].contains(&format!("Fresh cfg-if v{ver}"))
+                && !cargo_logs[1].contains(&format!("Compiling cfg-if v{ver}")),
+            "expected cached Fresh cfg-if across distinct job_id:\n{}",
+            cargo_logs[1]
+        );
+        assert!(
+            walkdir::WalkDir::new(cargo_target.join("cargo-registry-src"))
+                .into_iter()
+                .flatten()
+                .any(|e| e
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("cfg-if-"))),
+            "expected unpacked cfg-if to persist in target/cargo-registry-src"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn contiguous_prior_pass_enables_smart_gate_and_sealed_artifact_carry_forward() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let first = f.claim("main")?;
+    let p0 = f.engine.prior_seal(&first.identity.revision);
+    assert!(!p0.passed);
+    assert_eq!(p0.job_id, None);
+    assert_eq!(p0.deploy_kind, runner::DeployKind::Restart);
+
+    let first_out = f
+        .data
+        .join("jobs")
+        .join(first.job_id.to_string())
+        .join("out");
+    fs::create_dir_all(&first_out)?;
+    fs::write(first_out.join("app"), b"sealed-app-v1")?;
+    fs::write(first_out.join("web.tar"), b"sealed-web-v1")?;
+    let spec = app_artifacts();
+    let first_hashes = runner::seal(
+        &f.data,
+        first.job_id,
+        owner(),
+        &runner::PriorSeal::default(),
+        &spec,
+    )?;
+    f.engine.finish(&first, Ok(Some(first_hashes.clone())))?;
+
+    let commit_file = |rel: &str, body: &str, msg: &str| -> Result<()> {
+        let full = f.source.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(full, body)?;
+        vcs::git(&f.source, &["add", rel])?;
+        vcs::git(
+            &f.source,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                msg,
+            ],
+        )?;
+        Ok(())
+    };
+
+    commit_file("docs/note.md", "doc change\n", "docs only")?;
+    f.advance()?;
+    let second = f.engine.claim(&f.name)?.unwrap();
+    let p1 = f.engine.prior_seal(&second.identity.revision);
+    assert!(p1.passed);
+    assert_eq!(p1.job_id, Some(first.job_id));
+    assert_eq!(p1.deploy_kind, runner::DeployKind::Nothing);
+
+    let env_smart = runner::step_env(
+        &runner::SandboxPaths::canonical(),
+        &second.identity.revision,
+        4,
+        &BTreeMap::new(),
+        p1.passed,
+        true,
+        &BTreeMap::new(),
+    );
+    assert!(!env_smart.contains_key("LOCAL_CI_FULL_GATE"));
+    assert_eq!(env_smart["CARGO_INCREMENTAL"], "1");
+    assert_eq!(
+        env_smart["LOCAL_CI_TSC_BUILDINFO"],
+        "/tmp/ci/target/web-cache/tsc.tsbuildinfo"
+    );
+    assert_eq!(
+        env_smart["LOCAL_CI_WEB_VENDOR_CACHE"],
+        "/tmp/ci/target/web-cache/vendor"
+    );
+
+    let second_out = f
+        .data
+        .join("jobs")
+        .join(second.job_id.to_string())
+        .join("out");
+    fs::create_dir_all(&second_out)?;
+    let second_hashes = runner::seal(&f.data, second.job_id, owner(), &p1, &spec)?;
+    assert_eq!(second_hashes, first_hashes);
+    assert_eq!(
+        fs::read(f.data.join(format!("jobs/{}/sealed/app", second.job_id)))?,
+        b"sealed-app-v1"
+    );
+    assert_eq!(
+        fs::read(
+            f.data
+                .join(format!("jobs/{}/sealed/web.tar", second.job_id))
+        )?,
+        b"sealed-web-v1"
+    );
+    f.engine.finish(&second, Ok(Some(second_hashes)))?;
+
+    commit_file("web/src/app.ts", "export const v = 2;\n", "web only")?;
+    f.advance()?;
+    let third = f.engine.claim(&f.name)?.unwrap();
+    let p2 = f.engine.prior_seal(&third.identity.revision);
+    assert!(p2.passed);
+    assert_eq!(p2.job_id, Some(second.job_id));
+    assert_eq!(p2.deploy_kind, runner::DeployKind::Web);
+    let repo = f.engine.registry.repo(&f.name)?;
+    let (third_dir, _lease) = runner::stage(
+        &f.data,
+        third.job_id,
+        &third.identity,
+        repo,
+        owner(),
+        p2.clone(),
+        None,
+    )?;
+    assert_eq!(
+        fs::read(third_dir.join("out/.prior-app"))?,
+        b"sealed-app-v1"
+    );
+    fs::write(third_dir.join("out/web.tar"), b"sealed-web-v2")?;
+    let third_hashes = runner::seal(&f.data, third.job_id, owner(), &p2, &spec)?;
+    assert_eq!(third_hashes.0, first_hashes.0);
+    assert_ne!(third_hashes.1, first_hashes.1);
+    f.engine.finish(&third, Ok(Some(third_hashes)))?;
+
+    commit_file("crates/core/src/lib.rs", "pub fn x() {}\n", "rust edit")?;
+    f.advance()?;
+    let fourth = f.engine.claim(&f.name)?.unwrap();
+    let p3 = f.engine.prior_seal(&fourth.identity.revision);
+    assert!(p3.passed);
+    assert_eq!(p3.job_id, Some(third.job_id));
+    assert_eq!(p3.deploy_kind, runner::DeployKind::Restart);
+
+    let mut wrong_policy = fourth.identity.revision.clone();
+    wrong_policy.policy_sha256 = "f".repeat(64);
+    let p_mismatch = f.engine.prior_seal(&wrong_policy);
+    assert!(!p_mismatch.passed);
+    assert_eq!(p_mismatch.deploy_kind, runner::DeployKind::Restart);
+    Ok(())
+}
+
+#[test]
+fn classify_deploy_paths_matches_fail_closed_rules() {
+    use runner::{classify_deploy_paths, DeployKind::*};
+    let rules = DeployRules::default();
+    assert_eq!(
+        classify_deploy_paths(
+            [
+                "docs/a.md",
+                "README.md",
+                "verification/state-machine/a.tla",
+                "scripts/checks/x.sh"
+            ],
+            &rules
+        ),
+        Nothing
+    );
+    assert_eq!(
+        classify_deploy_paths(["docs/a.md", "web/src/main.tsx"], &rules),
+        Web
+    );
+    assert_eq!(
+        classify_deploy_paths(["web/src/main.tsx", "crates/core/src/lib.rs"], &rules),
+        Restart
+    );
+    assert_eq!(
+        classify_deploy_paths(["sql/migrations/001.sql"], &rules),
+        Restart
+    );
+    assert_eq!(classify_deploy_paths(["Cargo.toml"], &rules), Restart);
+    assert_eq!(classify_deploy_paths(["unknown/file.txt"], &rules), Restart);
+}

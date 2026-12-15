@@ -1,0 +1,7 @@
+[[step]]
+name = "Formatting"
+argv = ["cargo", "fmt", "--check"]
+
+[[step]]
+name = "Tests"
+argv = ["cargo", "test", "--locked"]

@@ -2,6 +2,46 @@
 
 `local-ci` is a pure-Rust local CI coordinator, unprivileged `bubblewrap` worker runner, and offline Git mirror manager. It splits build execution from receipt signing, keeps Rust and `pnpm` build caches warm across isolated jobs, seals deployment artifacts without rebuilding on deploy, and verifies its state machine against a TLA+ specification checked by `everystate`.
 
+## Run a check in any directory
+
+Use `local-check` to test the files on disk, including uncommitted changes. You need no registry, Git checkout, daemon, or root access. Direct checks run with your permissions and environment. Choose a trusted project and command. A direct result is unsigned and cannot authorize a deployment or replace a signed CI receipt.
+
+From this checkout, install the standalone executable into its own directory. Add the second line to your shell profile to keep it on your path.
+
+```sh
+cargo install --locked --path . --bin local-check --root "$HOME/.local/share/local-check"
+export PATH="$HOME/.local/share/local-check/bin:$PATH"
+```
+
+Run a command in the current directory or select one with `--repo`. Put the program and its arguments after `--`.
+
+```sh
+local-check -- cargo test --locked
+local-check --repo /path/to/project --json -- ./scripts/check "unit tests"
+```
+
+The `local-ci` binary in this release also supports `local-ci direct` with the same arguments. To try it from this checkout, run `cargo run --locked -- direct --repo /path/to/project -- cargo test --locked`.
+
+Both commands resolve the working directory before launch. They run only the program you specify, without shell expansion, script discovery, or a sandbox. Each invocation runs the check again. A passing check returns zero. A failing check returns the child's exit code, or 128 plus the signal number. An invalid directory, missing program, or launch error returns 2.
+
+By default, the child writes to your terminal. With `--json`, both child streams go to stderr and stdout contains one result. The `error` field describes setup failures. For a failed test, read the child's diagnostics on stderr.
+
+```json
+{"mode":"direct","signed":false,"repo":"/path/to/project","ok":false,"exit_code":1,"signal":null,"error":null}
+```
+
+### Run a project workflow
+
+Run `local-check --workflow local-check.toml --json` to repeat this repository's format and test steps. For another project, create an explicit TOML file with one or more uniquely named steps and a program plus its arguments in each array.
+
+```toml
+[[step]]
+name = "Tests"
+argv = ["cargo", "test", "--locked"]
+```
+
+Relative file names resolve under `--repo`. Review the file before running it. Every step runs with your own permissions. The runner validates the entire file first, executes steps in order and stops on the first failure. JSON includes the file's SHA-256 and each step's result and elapsed milliseconds. Later steps are marked skipped. Rerunning always reads the current files. Use the registered service for isolated builds with signed evidence.
+
 ## Architecture
 
 The runtime separates trust boundaries across a root coordinator, unprivileged per-job workers, and immutable signed receipts.
@@ -87,7 +127,7 @@ You can override paths and pluggable hooks with environment variables:
 
 ## Quickstart
 
-Build and run the full test suite (60 library tests and 2 CLI integration tests):
+Build and run the full test suite.
 
 ```sh
 cargo fmt --check
@@ -114,6 +154,7 @@ cargo run -- --help
 
 ## Repository layout
 
+- `src/direct.rs` runs unsigned checks for `local-check` and `local-ci direct`.
 - `src/engine.rs` implements the coordinator ledger, landing journal, scheduling, reconciliation, and receipt lookup.
 - `src/runner.rs` implements `bubblewrap` sandbox planning, canonical environment generation, source mtime preservation, and artifact sealing.
 - `src/receipt.rs` implements Ed25519 receipt signing and verification.

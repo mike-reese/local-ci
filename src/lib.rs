@@ -1,5 +1,6 @@
 mod config;
 mod deploy;
+mod direct;
 mod engine;
 mod gc;
 mod hooks;
@@ -24,6 +25,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+pub use direct::check_main;
+
 #[derive(Parser)]
 #[command(version, about = "Run and inspect isolated local CI")]
 struct Cli {
@@ -31,7 +34,11 @@ struct Cli {
     state_dir: Option<PathBuf>,
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        help = "Write JSON to stdout. Direct checks send child output to stderr"
+    )]
     json: bool,
     #[command(subcommand)]
     action: Action,
@@ -39,6 +46,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(about = direct::ABOUT)]
+    Direct(direct::Check),
     Run {
         #[command(flatten)]
         target: Target,
@@ -388,7 +397,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
         }
     };
     let response = match cli.action {
-        Action::Daemon
+        Action::Direct(_)
+        | Action::Daemon
         | Action::Worker { .. }
         | Action::WorkerSteps { .. }
         | Action::HookPostTool
@@ -453,6 +463,9 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
 
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Action::Direct(check) = cli.action {
+        return check.run(cli.json);
+    }
     let json = cli.json || matches!(cli.action, Action::HookPostTool | Action::HookStop { .. });
     match execute(cli, &Client::system()) {
         Ok((val, success)) => {

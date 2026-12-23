@@ -6,6 +6,7 @@ mod gc;
 mod hooks;
 mod ipc;
 mod lifecycle;
+mod merge_tree;
 mod observe;
 mod push;
 mod receipt;
@@ -49,6 +50,8 @@ struct Cli {
 enum Action {
     #[command(about = direct::ABOUT)]
     Direct(direct::Check),
+    /// Build an unsigned candidate tree without touching refs or a checkout
+    MergeTree(merge_tree::MergeTree),
     Run {
         #[command(flatten)]
         target: Target,
@@ -369,6 +372,7 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
             runner::worker(job_id)?;
             return Ok((Value::Null, true));
         }
+        Action::MergeTree(opts) => return opts.run(),
         _ => {}
     }
     let config = match cli.config {
@@ -414,7 +418,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
         | Action::WorkerSteps { .. }
         | Action::HookPostTool
         | Action::HookStop { .. }
-        | Action::RegisterRepo(_) => unreachable!(),
+        | Action::RegisterRepo(_)
+        | Action::MergeTree(_) => unreachable!(),
         Action::Run {
             target,
             retry,

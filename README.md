@@ -42,6 +42,33 @@ argv = ["cargo", "test", "--locked"]
 
 Relative file names resolve under `--repo`. Review the file before running it. Every step runs with your own permissions. The runner validates the entire file first, executes steps in order and stops on the first failure. JSON includes the file's SHA-256 and each step's result and elapsed milliseconds. Later steps are marked skipped. Rerunning always reads the current files. Use the registered service for isolated builds with signed evidence.
 
+## Build a candidate merge tree
+
+Use full lowercase commit IDs and the unique merge base. The repository can be bare. Git writes objects without changing your refs, index, or worktree.
+
+```sh
+local-ci merge-tree --repo . --base "$base" --ours "$ours" --theirs "$theirs" --json
+```
+
+Exit 0 returns a `tree` ID and route `text` for a clean Git merge or `driver` for a resolved conflict. Exit 1 returns route `neutral`, a null tree, a reason, and any affected paths. Exit 2 indicates invalid input or a setup error. The tree is unsigned. Run verification before landing. This command cannot authorize deployment.
+
+If a branch moves a directory, add `--ours-move old/ new/` or `--theirs-move old/ new/` for each move. Changes under the old prefix on the other branch require neutral integration even if Git reports a clean merge.
+
+For conflicts, you can supply `--drivers /absolute/path/to/local-ci.toml`. Keep the trusted policy and programs outside the target repository. The command ignores the checkout's Git drivers and reads the policy only for conflicts.
+
+```toml
+[merge]
+exclude = ["data/schema/**", "**/routes*.rs"]
+mergiraf = "/usr/bin/mergiraf"
+
+[merge.driver.example]
+command = "/opt/tools/merge-example"
+```
+
+The optional Mergiraf program handles Rust, TypeScript, JSON, TOML, Python, and shell files. An explicit extension takes precedence. Directory exclusions end in `/**`. Filename exclusions match at any depth and allow one `*`. SQL, Markdown, TSV, missing stages, changed modes, and symlink conflicts always require neutral integration.
+
+Each custom program runs with your privileges in a temporary directory with a fresh home. It receives the repository-relative path followed by absolute paths to the base, ours, and theirs files. Write only merged bytes to stdout and diagnostics to stderr. Exit 0 accepts the bytes, 1 declines, and 2 signals an error. Any failure withholds the entire tree.
+
 ## Architecture
 
 The runtime separates trust boundaries across a root coordinator, unprivileged per-job workers, and immutable signed receipts.

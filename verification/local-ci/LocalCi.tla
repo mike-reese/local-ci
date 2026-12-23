@@ -1,6 +1,6 @@
 ---------------------------- MODULE LocalCi ----------------------------
-(* Formal state machine of local-ci (V-01..V-12).
-   Tagged-sum mode splits three orthogonal planes without Cartesian blowup:
+(* Formal state machine of local-ci (V-01..V-13).
+   Tagged-sum mode splits four orthogonal planes without Cartesian blowup:
      1. mode = "lifecycle": coordinator ledger, continuous landing journal,
         per-repo single-runner claim, restart reconciliation, immutable
         root-signed receipts, sealed artifacts, contiguous-chain smart gate,
@@ -14,7 +14,9 @@
         index.db isolation, persistent target cargo-registry-src, and peer
         target hiding (runner.rs). Bound: 2 sequential jobs, 2 target keys.
      3. mode = "verification": a terminal result, signed evidence, a runner
-        or policy update, then two admissions against one journal entry. *)
+        or policy update, then two admissions against one journal entry.
+     4. mode = "preparation": one pinned job, acknowledgement loss, stop or
+        completion, then journal publication and retry after a restart. *)
 EXTENDS Naturals
 
 CONSTANT Broken
@@ -36,7 +38,9 @@ DeployRank(k) ==
 
 (* Neutral zero values for the inactive mode keep state space compact. *)
 EmptyLifecycle ==
-    [contract |-> [phase |-> 0, terminal |-> "none", change |-> "none",
+    [prep |-> [phase |-> 0, jobs |-> 0, starts |-> 0, state |-> "none",
+               landed |-> FALSE, receipts |-> 0, ack |-> 0, fault |-> "none"],
+     contract |-> [phase |-> 0, terminal |-> "none", change |-> "none",
                    current |-> FALSE, workerExit |-> 2, signedPass |-> FALSE, reused |-> FALSE,
                    queued |-> FALSE, attempt |-> 1, landings |-> 1],
      mainTip |-> [r \in Repos |-> 0],
@@ -393,12 +397,76 @@ AdmitTip ==
 
 VerificationDone == mode = "verification" /\ Evidence.phase = 4 /\ UNCHANGED vars
 
+(* Claims run at most once. Request retries use the same persisted key. A
+   preparation is private even when signed. Only landing exposes a receipt. *)
+P == lc.prep
+PrepFaults == {"none", "candidate", "base", "prior", "policy", "signature", "pin", "artifact"}
+PrepSubmit ==
+    /\ mode = "preparation"
+    /\ P.phase = 0
+    /\ lc' = [lc EXCEPT !.prep.phase = 1, !.prep.jobs = 1, !.prep.state = "queued"]
+    /\ UNCHANGED <<mode, sb>>
+
+PrepReplay ==
+    /\ mode = "preparation"
+    /\ P.phase = 1
+    /\ lc' = [lc EXCEPT !.prep.phase = 2, !.prep.jobs = IF Broken = "V-13a" THEN 2 ELSE 1]
+    /\ UNCHANGED <<mode, sb>>
+
+PrepClaim(stop) ==
+    /\ mode = "preparation"
+    /\ P.phase = 2
+    /\ lc' = [lc EXCEPT !.prep.phase = 3, !.prep.starts = IF stop THEN 0 ELSE 1,
+                         !.prep.state = IF stop THEN "cancelled" ELSE "running"]
+    /\ UNCHANGED <<mode, sb>>
+
+PrepFinish(result) ==
+    /\ mode = "preparation"
+    /\ P.phase = 3
+    /\ LET status == IF P.state = "cancelled" THEN P.state ELSE result
+       IN lc' = [lc EXCEPT !.prep.phase = 4, !.prep.state = status,
+                           !.prep.landed = Broken = "V-13b" /\ status = "passed"]
+    /\ UNCHANGED <<mode, sb>>
+
+PrepLand(fault) ==
+    /\ mode = "preparation"
+    /\ P.phase = 4
+    /\ LET match == fault = "none"
+                    \/ (Broken = "V-13c" /\ fault = "candidate")
+                    \/ (Broken = "V-13d" /\ fault = "base")
+                    \/ (Broken = "V-13e" /\ fault = "prior")
+                    \/ (Broken = "V-13f" /\ fault = "policy")
+                    \/ (Broken = "V-13g" /\ fault = "signature")
+                    \/ (Broken = "V-13h" /\ fault = "pin")
+                    \/ (Broken = "V-13i" /\ fault = "artifact")
+           pass == P.state = "passed" \/ (Broken = "V-13j" /\ P.state = "cancelled")
+                  \/ (Broken = "V-13k" /\ P.state = "stopping")
+                  \/ (Broken = "V-13l" /\ P.state = "failed")
+                  \/ (Broken = "V-13q" /\ P.state = "invalidated")
+           promote == match /\ pass
+       IN lc' = [lc EXCEPT !.prep.phase = 5, !.prep.fault = fault,
+                           !.prep.landed = promote, !.prep.receipts = IF promote THEN 1 ELSE 0,
+                           !.prep.jobs = IF promote /\ Broken # "V-13m" THEN 1 ELSE 2,
+                           !.prep.starts = IF promote /\ Broken = "V-13p" THEN 2 ELSE P.starts,
+                           !.prep.ack = IF promote THEN 1 ELSE 2]
+    /\ UNCHANGED <<mode, sb>>
+
+PrepRepeatLanding ==
+    /\ mode = "preparation"
+    /\ P.phase = 5
+    /\ lc' = [lc EXCEPT !.prep.phase = 6,
+                         !.prep.ack = IF Broken = "V-13n" THEN 3 ELSE P.ack,
+                         !.prep.receipts = IF Broken = "V-13o" THEN 2 ELSE P.receipts]
+    /\ UNCHANGED <<mode, sb>>
+
+PrepDone == mode = "preparation" /\ P.phase = 6 /\ UNCHANGED vars
+
 (* =====================================================================
    INIT & NEXT
    ===================================================================== *)
 
 Init ==
-    /\ mode \in {"lifecycle", "sandbox", "verification"}
+    /\ mode \in {"lifecycle", "sandbox", "verification", "preparation"}
     /\ lc = EmptyLifecycle
     /\ sb = EmptySandbox
 
@@ -424,11 +492,18 @@ Next ==
     \/ SignTerminal
     \/ AdmitTip
     \/ VerificationDone
+    \/ PrepSubmit
+    \/ PrepReplay
+    \/ \E stop \in BOOLEAN : PrepClaim(stop)
+    \/ \E result \in {"passed","failed","stopping","cancelled","invalidated"} : PrepFinish(result)
+    \/ \E fault \in PrepFaults : PrepLand(fault)
+    \/ PrepRepeatLanding
+    \/ PrepDone
 
 Spec == Init /\ [][Next]_vars
 
 (* =====================================================================
-   SAFETY INVARIANTS (V-01..V-12)
+   SAFETY INVARIANTS (V-01..V-13)
    ===================================================================== *)
 
 (* V-01: At most one Running job per repository (engine.rs::claim). *)
@@ -543,4 +618,17 @@ V12_CurrentTipPolicyRotation ==
         /\ Evidence.queued = (PolicyChanged /\ Evidence.current)
         /\ Evidence.attempt = (IF PolicyChanged /\ Evidence.current THEN 2 ELSE 1)
         /\ Evidence.landings = 1
+
+(* V-13: prepare, inspect_candidate, prepared_landing, record_landing.
+   The fallback queues a distinct ordinary job. It cannot publish the private
+   receipt, even for one mismatched input. *)
+V13_ExactPreparationPromotion ==
+    mode = "preparation" =>
+       /\ P.starts <= 1
+       /\ (P.phase \in 1..4 => P.jobs = 1 /\ ~P.landed /\ P.receipts = 0)
+       /\ (P.phase >= 5 =>
+            /\ P.landed = (P.state = "passed" /\ P.fault = "none")
+            /\ (P.landed => P.ack = 1 /\ P.jobs = 1 /\ P.starts = 1 /\ P.receipts = 1)
+            /\ (~P.landed => P.ack = 2 /\ P.jobs = 2 /\ P.receipts = 0))
+
 ========================================================================

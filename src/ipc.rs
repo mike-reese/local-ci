@@ -1,5 +1,5 @@
 use crate::config::{hash_file, SOCKET};
-use crate::engine::{Engine, Job, Proof, Publication, Selector};
+use crate::engine::{Attempt, Engine, Job, Prepare, Proof, Publication, Selector};
 use crate::{gc, vcs};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,13 @@ pub(crate) const FRAME_BYTES: u64 = 1024 * 1024;
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Message {
+    Prepare(Prepare),
+    PrepareStatus(Attempt),
+    PrepareCancel(Attempt),
+    JobView {
+        repo: String,
+        job_id: u64,
+    },
     Status {
         repo: String,
     },
@@ -89,6 +96,10 @@ pub(crate) fn dispatch(
         _ => ensure!(uid == allowed, "unauthorized socket operation"),
     }
     let value = match request {
+        Message::Prepare(query) => engine.prepare(query)?,
+        Message::PrepareStatus(query) => engine.prepare_status(query, false)?,
+        Message::PrepareCancel(query) => engine.prepare_status(query, true)?,
+        Message::JobView { repo, job_id } => engine.job_view(&repo, job_id)?,
         Message::BootstrapMain {
             repo,
             before,

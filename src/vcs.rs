@@ -106,20 +106,7 @@ pub fn source_tip(repo: &Repo, reference: &str, owner: Option<u32>) -> Result<St
     Ok(sha)
 }
 
-pub fn mirror(path: &Path, source: &Repo, owner: Option<u32>) -> Result<String> {
-    let parent = path.parent().context("mirror directory")?;
-    fs::create_dir_all(parent)?;
-    if !path.try_exists()? {
-        let tmp = tempfile::tempdir_in(parent)?;
-        git(tmp.path(), &["init", "--bare", "--initial-branch=main"])?;
-        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
-        fs::rename(tmp.path(), path)?;
-    }
-    ensure!(
-        path.symlink_metadata()?.is_dir()
-            && git(path, &["rev-parse", "--is-bare-repository"])? == "true",
-        "expected a bare mirror"
-    );
+fn fetch_refs(path: &Path, source: &Repo, owner: Option<u32>, refs: &[&str]) -> Result<()> {
     let mut fetch = git_command(path);
     fetch.args([
         "-c",
@@ -137,12 +124,70 @@ pub fn mirror(path: &Path, source: &Repo, owner: Option<u32>) -> Result<String> 
         "file://{}",
         source.path.to_str().context("non-UTF8 repository")?
     );
-    checked(fetch.args([
-        "--",
-        &url,
-        "+refs/heads/*:refs/incoming/heads/*",
-        "+refs/tags/*:refs/incoming/tags/*",
-    ]))?;
+    checked(fetch.args(["--", &url]).args(refs))?;
+    Ok(())
+}
+
+pub fn fetch_candidate(
+    path: &Path,
+    source: &Repo,
+    owner: Option<u32>,
+    pin: &str,
+    sha: &str,
+    base: &str,
+) -> Result<String> {
+    let name = pin
+        .strip_prefix("refs/land-queue/candidates/")
+        .context("expected a queue candidate ref")?;
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "invalid candidate name"
+    );
+    git(Path::new("/"), &["check-ref-format", pin])?;
+    ensure!(
+        source_tip(source, pin, owner)? == sha,
+        "candidate ref changed"
+    );
+    let held = format!("refs/local-ci/prepared/{sha}");
+    fetch_refs(path, source, owner, &[pin])?;
+    ensure!(
+        git(path, &["rev-parse", "--verify", "FETCH_HEAD"])? == sha
+            && rev(path, sha)? == sha
+            && source_tip(source, pin, owner)? == sha,
+        "candidate ref changed or does not name a commit"
+    );
+    git(path, &["merge-base", "--is-ancestor", base, sha])
+        .context("candidate does not descend from base")?;
+    git(path, &["update-ref", &held, sha])?;
+    git(path, &["rev-parse", &format!("{sha}^{{tree}}")])
+}
+
+pub fn mirror(path: &Path, source: &Repo, owner: Option<u32>) -> Result<String> {
+    let parent = path.parent().context("mirror directory")?;
+    fs::create_dir_all(parent)?;
+    if !path.try_exists()? {
+        let tmp = tempfile::tempdir_in(parent)?;
+        git(tmp.path(), &["init", "--bare", "--initial-branch=main"])?;
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755))?;
+        fs::rename(tmp.path(), path)?;
+    }
+    ensure!(
+        path.symlink_metadata()?.is_dir()
+            && git(path, &["rev-parse", "--is-bare-repository"])? == "true",
+        "expected a bare mirror"
+    );
+    fetch_refs(
+        path,
+        source,
+        owner,
+        &[
+            "+refs/heads/*:refs/incoming/heads/*",
+            "+refs/tags/*:refs/incoming/tags/*",
+        ],
+    )?;
     let main = rev(path, "refs/incoming/heads/main")?;
     ensure!(
         main == source_tip(source, MAIN, owner)?,
@@ -201,6 +246,20 @@ pub fn checkout(mirror: &Path, src: &Path, sha: &str) -> Result<()> {
             .arg(mirror)
             .arg(src),
     )?;
+    if rev(src, sha).is_err() {
+        let pin = format!("refs/local-ci/prepared/{sha}");
+        git(
+            src,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-auto-maintenance",
+                "origin",
+                &pin,
+            ],
+        )?;
+        ensure!(rev(src, "FETCH_HEAD")? == sha, "wrong prepared checkout");
+    }
     git(src, &["checkout", "--detach", sha])?;
     ensure!(
         rev(src, "HEAD")? == sha && git(src, &["status", "--porcelain", "--ignored"])?.is_empty(),

@@ -1,3 +1,4 @@
+mod preparation;
 use crate::config::{
     atomic, digest, hash_file, publish_evidence, read_json, root_owned, uid, Registry, Repo, BIN,
     DATA, ETC, MAIN,
@@ -5,6 +6,8 @@ use crate::config::{
 use crate::receipt::{load_key, lower_hex, Identity, Receipt, Revision, Scope, Verdict};
 use crate::{gc, runner, vcs, verdict};
 use anyhow::{ensure, Context, Result};
+pub use preparation::{Attempt, Prepare};
+use preparation::{Disposition, Preparation};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -36,16 +39,27 @@ pub struct Job {
     pub identity: Identity,
     pub state: State,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preparation: Option<Preparation>,
 }
 
 impl Job {
     fn receipt_path(&self, data: &Path) -> PathBuf {
         data.join("receipts")
             .join(&self.identity.revision.repo)
-            .join(format!("{}.json", self.job_id))
+            .join(format!(
+                "{}.{}",
+                self.job_id,
+                if self.candidate().is_some() {
+                    "prepared"
+                } else {
+                    "json"
+                }
+            ))
     }
 
     fn authenticate(&self, data: &Path, registry: &Registry, public: &[u8]) -> Result<Receipt> {
+        let repo = registry.repo(&self.identity.revision.repo)?;
         let path = self.receipt_path(data);
         let meta = path.symlink_metadata()?;
         ensure!(
@@ -61,9 +75,16 @@ impl Job {
             serde_json::from_slice::<Value>(&raw)? == serde_json::to_value(&signed)?,
             "invalid receipt shape"
         );
-        let repo = registry.repo(&self.identity.revision.repo)?;
         let require_artifacts = repo.requires_sealed_artifacts(self.identity.revision.scope);
-        signed.verify(public, &self.identity, require_artifacts)?;
+        match self.binding(data, signed.payload.verdict)? {
+            Some(binding) => signed.verify_preparation(
+                public,
+                &self.identity,
+                require_artifacts,
+                Some(&binding),
+            )?,
+            None => signed.verify(public, &self.identity, require_artifacts)?,
+        }
         ensure!(
             signed.payload.job_id.is_none_or(|id| id == self.job_id),
             "receipt job mismatch"
@@ -131,10 +152,23 @@ impl Ledger {
         let mut landings = self.landings.iter();
         let mut tips = std::collections::BTreeMap::new();
         let mut attempts = std::collections::BTreeMap::new();
+        let mut keys = std::collections::BTreeSet::new();
         for (index, job) in self.jobs.iter().enumerate() {
             ensure!(job.job_id == index as u64 + 1, "missing job in ledger");
             let id = &job.identity;
             let revision = &id.revision;
+            if let Some(prep) = &job.preparation {
+                prep.check(job)?;
+                if let Some(key) = prep.key() {
+                    ensure!(
+                        keys.insert((&revision.repo, key)),
+                        "duplicate preparation key"
+                    );
+                }
+                if job.candidate().is_some() {
+                    continue;
+                }
+            }
             if revision.scope != Scope::Landed {
                 continue;
             }
@@ -145,7 +179,8 @@ impl Ledger {
                     .checked_sub(1)
                     .and_then(|i| self.jobs.get(i as usize));
                 ensure!(
-                    original.is_some_and(|first| first.identity.attempt == 1
+                    original.is_some_and(|first| first.candidate().is_none()
+                        && first.identity.attempt == 1
                         && first.job_id < job.job_id
                         && same_landing(&first.identity.revision, revision))
                         && previous == Some(id.attempt - 1),
@@ -175,7 +210,8 @@ impl Ledger {
     fn find(&self, query: &Selector) -> Option<&Job> {
         self.jobs.iter().rev().find(|job| {
             let r = &job.identity.revision;
-            query.repo == r.repo
+            job.candidate().is_none()
+                && query.repo == r.repo
                 && query.git_ref == r.git_ref
                 && query.scope == r.scope
                 && query.sha.as_ref().is_none_or(|sha| sha == &r.sha)
@@ -190,7 +226,8 @@ impl Ledger {
         let next_id = self.jobs.len() as u64 + 1;
         let previous = self.jobs.iter_mut().rev().find(|job| {
             let r = &job.identity.revision;
-            r.repo == revision.repo
+            job.candidate().is_none()
+                && r.repo == revision.repo
                 && r.scope == revision.scope
                 && r.git_ref == revision.git_ref
                 && (r.scope == Scope::Review || r.sha == revision.sha)
@@ -227,11 +264,24 @@ impl Ledger {
             prev.state = State::Superseded;
             prev.reason = "replaced by newer CI job".into();
         }
+        self.enqueue(data, revision, Some((run_id, attempt)), None)
+    }
+
+    fn enqueue(
+        &mut self,
+        data: &Path,
+        revision: Revision,
+        run: Option<(u64, u32)>,
+        preparation: Option<Preparation>,
+    ) -> Result<Job> {
+        let next_id = self.jobs.len() as u64 + 1;
+        let (run_id, attempt) = run.unwrap_or((next_id, 1));
         let target = gc::root(data, &revision.repo);
         fs::create_dir_all(&target)?;
         ensure!(target.symlink_metadata()?.is_dir(), "invalid target root");
         let job = Job {
             job_id: next_id,
+            preparation,
             identity: Identity {
                 run_id,
                 attempt,
@@ -542,6 +592,15 @@ impl Engine {
             let reason = self.path(&job).with_extension("reason");
             self.mutate(|ledger| {
                 let record = &mut ledger.jobs[(job.job_id - 1) as usize];
+                if record.stopping() {
+                    record.stopped();
+                    return Ok(());
+                }
+                if let Ok(proof) = &evidence {
+                    if proof.payload.verdict == Verdict::Failed {
+                        record.failure(proof.payload.gate.as_ref());
+                    }
+                }
                 record.state = match evidence {
                     Ok(proof) if proof.payload.verdict == Verdict::Passed => State::Passed,
                     _ => {
@@ -753,12 +812,51 @@ impl Engine {
             prior_sha: before.clone(),
             policy_sha256: self.policy_at(&repo, &after)?,
         };
+        let prepared = if main == after {
+            self.prepared_landing(&revision)?
+        } else {
+            None
+        };
         ensure!(
             vcs::source_tip(source, MAIN, self.owner)? == main,
             "main changed during admission"
         );
         let landing = self.mutate(|ledger| {
-            let job = ledger.submit(&self.data, revision, false)?;
+            let job = if let Some((id, signed)) = prepared {
+                let job = &mut ledger.jobs[(id - 1) as usize];
+                ensure!(
+                    job.state == State::Passed && job.identity.revision == revision,
+                    "preparation changed"
+                );
+                job.preparation
+                    .as_mut()
+                    .context("missing preparation")?
+                    .disposition = Disposition::Promoted;
+                let path = self.path(job);
+                if path.try_exists()? {
+                    let existing = self.read_receipt(job)?;
+                    ensure!(
+                        serde_json::to_vec(&existing)? == serde_json::to_vec(&signed)?,
+                        "conflicting promotion receipt"
+                    );
+                } else {
+                    publish_evidence(&path, &serde_json::to_vec(&signed)?)?;
+                }
+                job.clone()
+            } else {
+                ledger.submit(&self.data, revision, false)?
+            };
+            for other in &mut ledger.jobs {
+                let r = &other.identity.revision;
+                if other.candidate().is_some()
+                    && r.repo == repo
+                    && r.prior_sha != after
+                    && !other.stopping()
+                    && (other.state.active() || other.state == State::Passed)
+                {
+                    other.invalidate("landing changed the preparation base");
+                }
+            }
             let entry = Landing {
                 repo,
                 before,
@@ -941,7 +1039,8 @@ impl Engine {
             let next = state
                 .jobs
                 .iter_mut()
-                .find(|job| job.state == State::Queued && job.identity.revision.repo == repo);
+                .filter(|job| job.state == State::Queued && job.identity.revision.repo == repo)
+                .min_by_key(|job| job.candidate().is_some_and(|p| p.speculative));
             if let Some(job) = next {
                 job.state = State::Running;
                 return Ok(Some(job.clone()));
@@ -992,7 +1091,8 @@ impl Engine {
                 .rev()
                 .find(|job| {
                     let prev = &job.identity.revision;
-                    prev.repo == r.repo
+                    job.candidate().is_none()
+                        && prev.repo == r.repo
                         && prev.scope == Scope::Landed
                         && prev.git_ref == MAIN
                         && prev.sha == r.prior_sha
@@ -1054,11 +1154,19 @@ impl Engine {
     ) -> Result<Option<(String, String)>> {
         let id = &job.identity;
         let r = &id.revision;
-        ensure!(self.valid(r, false)?, "stale build request");
+        ensure!(self.job_current(job)?, "stale build request");
         let repo = self.registry.repo(&r.repo)?;
-        let prior = self.prior_seal(r);
+        let prior = job.prior(self);
         let (dir, lease) = {
             let _guard = self.admission[&r.repo].lock().unwrap();
+            if job.candidate().is_some() {
+                let current = self.ledger.lock().unwrap();
+                let current = &current.jobs[(job.job_id - 1) as usize];
+                ensure!(
+                    current.state == State::Running && !current.stopping(),
+                    "preparation stopped"
+                );
+            }
             runner::stage(
                 &self.data,
                 job.job_id,
@@ -1099,7 +1207,8 @@ impl Engine {
         report: Option<verdict::Envelope>,
     ) -> Result<()> {
         let r = &job.identity.revision;
-        let current = self.valid(r, false);
+        let _guard = self.admission[&r.repo].lock().unwrap();
+        let current = self.job_current(job);
         let require_artifacts = self
             .registry
             .repo(&r.repo)
@@ -1113,6 +1222,10 @@ impl Engine {
                 record.state == State::Running && record.identity == job.identity,
                 "job no longer running"
             );
+            if record.stopping() {
+                record.stopped();
+                return Ok(());
+            }
             if !matches!(current, Ok(true)) {
                 record.state = State::Superseded;
                 record.reason = "source or policy unavailable or changed".into();
@@ -1121,6 +1234,7 @@ impl Engine {
             let (verdict, artifacts) = match result {
                 Ok(digests) => (Verdict::Passed, digests),
                 Err(e) => {
+                    record.failure(report.as_ref());
                     record.reason = format!("{e:#}");
                     (Verdict::Failed, None)
                 }
@@ -1140,6 +1254,7 @@ impl Engine {
                 artifacts,
                 require_artifacts,
                 crate::receipt::Evidence {
+                    preparation: job.binding(&self.data, verdict)?,
                     job_id: job.job_id,
                     runner_binary_sha256: self.binary.clone(),
                     gate: report,
@@ -1178,7 +1293,9 @@ impl Engine {
             status
         });
         runner::cleanup(&self.data, job.job_id)?;
-        self.finish_verified(job, result, report)
+        let finished = self.finish_verified(job, result, report);
+        self.ready.notify_all();
+        finished
     }
 
     pub fn schedule(self: Arc<Self>, repo: &str) -> Result<()> {
@@ -1214,6 +1331,10 @@ impl Engine {
         Ok(json!({
             "ok": true,
             "repo": repo,
+            "path": cfg.path,
+            "branch": MAIN,
+            "capabilities":{"prepare":true,"prepare_request":true,"prepare_cancel":true,"job_view":true,
+                "prepare_parallel":false,"prepare_max_concurrency":1},
             "sha": tip,
             "policy_sha256": policy,
             "verification_policy_sha256": policy,

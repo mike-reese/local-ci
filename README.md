@@ -69,6 +69,33 @@ The optional Mergiraf program handles Rust, TypeScript, JSON, TOML, Python, and 
 
 Each custom program runs with your privileges in a temporary directory with a fresh home. It receives the repository-relative path followed by absolute paths to the base, ours, and theirs files. Write only merged bytes to stdout and diagnostics to stderr. Exit 0 accepts the bytes, 1 declines, and 2 signals an error. Any failure withholds the entire tree.
 
+## Check a candidate before landing
+
+Pin a commit that descends from the current main tip in the registered source repository. Give each queue request a stable key. Keep the pin until the landing is recorded.
+
+```sh
+base=$(git rev-parse refs/heads/main)
+candidate=$(git rev-parse topic)
+pin=refs/land-queue/candidates/change-42
+git update-ref "$pin" "$candidate" ""
+response=$(local-ci prepare --repo . --ref "$pin" --candidate "$candidate" --base "$base" \
+  --request-key change-42 --no-wait --json)
+id=$(printf '%s\n' "$response" | jq -er .job_id)
+```
+
+With `--no-wait`, an accepted request returns its job ID immediately. Otherwise the CLI polls until completion or timeout. Repeat the same request after a lost reply to recover the same job and outcome, including a failed or cancelled attempt. Changing its candidate, base, pin or scheduling priority is an error. Use a new key for the next attempt. The optional `--speculative` flag queues a candidate behind required work for the same repository.
+
+```sh
+local-ci prepare-status --repo . --job-id "$id" --request-key change-42 --json
+local-ci job-view --repo . --job-id "$id" --json
+```
+
+To stop this job, run `local-ci prepare-cancel --repo . --job-id "$id" --request-key change-42 --json`. Supply the original key when cancelling a keyed attempt.
+
+`prepare-status` returns 0 for active and passed jobs, 1 for terminal failures and invalidations, and 2 for invalid requests or an unavailable coordinator. Only a verified rejection reports `rejected`. Infrastructure failures and stalls carry distinct outcomes. Cancellation is acknowledged only after the worker has stopped and scratch has been removed. Retry a stopping cancellation with the same ID and key.
+
+Preparation runs the landed plan in the normal worker. Its private signature binds the request, prior attempt and sealed files. Ordinary status and deployment cannot use it. After publication, the coordinator checks the exact current main tip, pin, base, tree, policy, prior evidence, artifacts and signature. A match reuses the job, run and attempt and signs its unchanged payload for landing. Repeating that publication returns the same acknowledgment. A mismatch queues an ordinary build. No preparation command moves main.
+
 ## Architecture
 
 The runtime separates trust boundaries across a root coordinator, unprivileged per-job workers, and immutable signed receipts.
@@ -208,7 +235,7 @@ The following environment variables configure paths and hooks.
 
 ## Formal verification
 
-`verification/local-ci/LocalCi.tla` models coordinator lifecycle, sandbox cache isolation and verification evidence. With deadlock checking enabled, `everystate` 0.4.1 checks all 12 invariants over 6,654 generated states and 2,492 distinct states. Each of 29 mutations must fail on its designated invariant.
+`verification/local-ci/LocalCi.tla` models coordinator lifecycle, sandbox cache isolation and verification evidence. With deadlock checking enabled, `everystate` 0.4.1 checks all 13 invariants over 6,813 generated states and 2,599 distinct states. Each of 46 mutations must fail on its designated invariant.
 
 | Property | Invariant enforced | Broken variants caught |
 |---|---|---|
@@ -224,6 +251,7 @@ The following environment variables configure paths and hooks.
 | `V-10` | Workers preserve validated outcomes. Smart diff-routed landed checks require a same-policy root-signed sealed pass for `prior_sha`. | `V-10a` through `V-10h` |
 | `V-11` | Carrying forward sealed deploy artifacts requires a valid prior same-policy sealed pass and monotonic deploy classification. | `V-11a` |
 | `V-12` | Only a current tip can rotate to a new policy, with one new attempt and no duplicate landing or reuse of stale evidence. | `V-12a` through `V-12e` |
+| `V-13` | Only a sealed, current preparation can become a signed landing. Replayed requests and publications preserve job identity. | `V-13a` through `V-13q` |
 
 ## Quickstart
 
@@ -234,7 +262,7 @@ cargo fmt --check
 cargo test --locked
 ```
 
-Run the model checker and all 29 mutations with `everystate` 0.4.1 and `jq`.
+Run the model checker and all 46 mutations with `everystate` 0.4.1 and `jq`.
 
 ```sh
 verification/local-ci/verify.sh --check-broken

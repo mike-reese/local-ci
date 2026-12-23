@@ -52,6 +52,28 @@ enum Action {
     Direct(direct::Check),
     /// Build an unsigned candidate tree without touching refs or a checkout
     MergeTree(merge_tree::MergeTree),
+    /// Check an immutable queue candidate before landing
+    Prepare {
+        #[command(flatten)]
+        request: engine::Prepare,
+        #[arg(long)]
+        no_wait: bool,
+        #[arg(long, default_value = "1800", value_parser = duration)]
+        timeout: Duration,
+        #[arg(long, default_value = "4", value_parser = duration)]
+        poll_interval: Duration,
+    },
+    /// Inspect an exact preparation attempt
+    PrepareStatus(engine::Attempt),
+    /// Cancel an exact queued or running preparation
+    PrepareCancel(engine::Attempt),
+    /// Inspect a job by repository and ID
+    JobView {
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long)]
+        job_id: u64,
+    },
     Run {
         #[command(flatten)]
         target: Target,
@@ -351,6 +373,13 @@ fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value>
     }))
 }
 
+fn preparation_reply(value: Value) -> Result<(Value, bool)> {
+    let ok = value["ok"]
+        .as_bool()
+        .context("invalid preparation response")?;
+    Ok((value, ok))
+}
+
 fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
     match cli.action {
         Action::Preflight { receipts } => {
@@ -424,6 +453,52 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
         | Action::HookStop { .. }
         | Action::RegisterRepo(_)
         | Action::MergeTree(_) => unreachable!(),
+        Action::Prepare {
+            mut request,
+            no_wait,
+            timeout,
+            poll_interval,
+        } => {
+            ensure!(
+                no_wait || !poll_interval.is_zero(),
+                "poll interval must be positive"
+            );
+            request.repo = cfg.resolve(&request.repo)?.0.into();
+            let start = Instant::now();
+            let mut value = client.call(Message::Prepare(request.clone()))?;
+            let query = engine::Attempt {
+                repo: request.repo,
+                job_id: value["job_id"]
+                    .as_u64()
+                    .context("missing preparation job")?,
+                request_key: request.request_key,
+                candidate: Some(request.candidate),
+                base: Some(request.base),
+            };
+            while !no_wait && value["state"] == "active" {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                ensure!(
+                    !remaining.is_zero(),
+                    "preparation is still active, resume job {}",
+                    query.job_id
+                );
+                std::thread::sleep(poll_interval.min(remaining));
+                value = client.call(Message::PrepareStatus(query.clone()))?;
+            }
+            return preparation_reply(value);
+        }
+        Action::PrepareStatus(mut query) => {
+            query.repo = cfg.resolve(&query.repo)?.0.into();
+            return preparation_reply(client.call(Message::PrepareStatus(query))?);
+        }
+        Action::PrepareCancel(mut query) => {
+            query.repo = cfg.resolve(&query.repo)?.0.into();
+            return preparation_reply(client.call(Message::PrepareCancel(query))?);
+        }
+        Action::JobView { repo, job_id } => client.call(Message::JobView {
+            repo: cfg.resolve(&repo)?.0.into(),
+            job_id,
+        })?,
         Action::Run {
             target,
             retry,

@@ -2004,6 +2004,7 @@ fn signed_evidence_files_cannot_be_replaced_even_with_stale_running_ledger() -> 
         None,
         false,
         crate::receipt::Evidence {
+            preparation: None,
             job_id: job.job_id,
             runner_binary_sha256: digest(b"engine"),
             gate: None,
@@ -3885,3 +3886,4 @@ fn preflight_authenticates_history_without_changing_any_attempt() -> Result<()> 
     assert_eq!(fs::read(&path)?, before);
     Ok(())
 }
+mod preparation;

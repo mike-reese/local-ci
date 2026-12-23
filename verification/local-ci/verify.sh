@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Formal verification runner for local-ci (V-01..V-12).
+# Formal verification runner for local-ci (V-01..V-13).
 # Conventions:
 #   - EVERYSTATE resolution (env -> PATH -> mise shims -> /usr/local/lib/local-ci/tools/bin -> ~/.cargo/bin)
 #   - clean env invocation with EVERYSTATE_STEP_CACHE=off default and explicit -workers
@@ -216,9 +216,16 @@ if (( AUDIT_VERIFIERS == 1 )); then
             malformed_or_mismatched_envelopes_never_authorize_a_pass \
             zero_exit_without_exact_success_and_missing_verdict_both_fail \
             prior_version_signatures_preserve_exact_payload_bytes \
-            smart_gate_never_falls_back_to_an_older_pass_after_a_retry
+            smart_gate_never_falls_back_to_an_older_pass_after_a_retry \
+            prepare_replays_lost_ack_and_promotes_one_exact_job_after_restart \
+            prepare_key_is_bound_to_commit_ref_base_lane_and_attempt \
+            prepare_running_cancellation_cannot_ack_or_publish_before_cleanup \
+            prepare_falls_back_on_stale_policy_prior_pin_or_malformed_proof \
+            prepare_reports_verified_failure_and_never_reuses_a_failed_attempt \
+            prepare_prioritizes_required_jobs_and_holds_a_stale_runner_until_cleanup \
+            prepare_concurrent_submissions_and_interrupted_publication_preserve_exact_receipt
     )
-    rust_pass=12
+    rust_pass=19
 fi
 
 elapsed=$(( $(date +%s) - started_at ))

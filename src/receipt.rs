@@ -74,6 +74,7 @@ pub struct Payload {
 }
 
 pub struct Evidence {
+    pub preparation: Option<String>,
     pub job_id: u64,
     pub runner_binary_sha256: String,
     pub gate: Option<crate::verdict::Envelope>,
@@ -113,6 +114,37 @@ pub fn load_key(dir: &Path) -> Result<Ed25519KeyPair> {
 }
 
 impl Receipt {
+    fn signing_bytes(payload: &Payload, preparation: Option<&str>) -> Result<Vec<u8>> {
+        Ok(match preparation {
+            Some(binding) => serde_json::to_vec(&("local-ci.prepare.v1", binding, payload))?,
+            None => serde_json::to_vec(payload)?,
+        })
+    }
+
+    pub(crate) fn promote(
+        mut self,
+        key: &Ed25519KeyPair,
+        expected: &Identity,
+        artifacts: bool,
+        binding: &str,
+    ) -> Result<Self> {
+        self.verify_preparation(
+            key.public_key().as_ref(),
+            expected,
+            artifacts,
+            Some(binding),
+        )?;
+        ensure!(
+            self.payload.verdict == Verdict::Passed && self.payload.version == 2,
+            "expected a verified preparation"
+        );
+        self.signature = hex::encode(
+            key.sign(&Self::signing_bytes(&self.payload, None)?)
+                .as_ref(),
+        );
+        Ok(self)
+    }
+
     pub fn issue(
         key: &Ed25519KeyPair,
         id: &Identity,
@@ -143,9 +175,10 @@ impl Receipt {
             rust_sha256,
             web_sha256,
         };
-        let signature = hex::encode(key.sign(&serde_json::to_vec(&payload)?).as_ref());
+        let binding = evidence.preparation.as_deref();
+        let signature = hex::encode(key.sign(&Self::signing_bytes(&payload, binding)?).as_ref());
         let receipt = Self { payload, signature };
-        receipt.verify(key.public_key().as_ref(), id, require_artifacts)?;
+        receipt.verify_preparation(key.public_key().as_ref(), id, require_artifacts, binding)?;
         Ok(receipt)
     }
 
@@ -155,13 +188,26 @@ impl Receipt {
         expected: &Identity,
         require_artifacts: bool,
     ) -> Result<()> {
+        self.verify_preparation(public, expected, require_artifacts, None)
+    }
+
+    pub(crate) fn verify_preparation(
+        &self,
+        public: &[u8],
+        expected: &Identity,
+        require_artifacts: bool,
+        binding: Option<&str>,
+    ) -> Result<()> {
         let p = &self.payload;
         ensure!(
             lower_hex(&self.signature, 128),
             "invalid signature encoding"
         );
         UnparsedPublicKey::new(&ED25519, public)
-            .verify(&serde_json::to_vec(p)?, &hex::decode(&self.signature)?)
+            .verify(
+                &Self::signing_bytes(p, binding)?,
+                &hex::decode(&self.signature)?,
+            )
             .map_err(|_| anyhow::anyhow!("invalid signature"))?;
         let r = &expected.revision;
         slug(&p.repo)?;

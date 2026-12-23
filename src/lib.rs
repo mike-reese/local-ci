@@ -307,6 +307,7 @@ fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value>
         workflow: None,
         pnpm: false,
         incremental: false,
+        network_fetch: None,
         env: BTreeMap::new(),
         artifacts: None,
         publish: None,

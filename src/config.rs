@@ -120,6 +120,42 @@ pub struct PublishConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NetworkFetch(Vec<String>);
+
+impl NetworkFetch {
+    pub fn argv(&self) -> Result<(&Path, &[String])> {
+        let (program, args) = self
+            .0
+            .split_first()
+            .context("empty network_fetch command")?;
+        ensure!(
+            program.starts_with("/usr/")
+                && program
+                    .split('/')
+                    .skip(1)
+                    .all(|part| !matches!(part, "" | "." | ".."))
+                && self.0.iter().all(|arg| !arg.contains('\0')),
+            "network_fetch needs an absolute helper under /usr"
+        );
+        Ok((Path::new(program), args))
+    }
+
+    pub fn check_helper(&self) -> Result<()> {
+        let (program, _) = self.argv()?;
+        for parent in program.ancestors().skip(1) {
+            root_owned(parent, true)?;
+        }
+        root_owned(program, false)?;
+        ensure!(
+            program.metadata()?.mode() & 0o111 != 0,
+            "network_fetch helper is not executable"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Repo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +177,8 @@ pub struct Repo {
     pub pnpm: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incremental: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_fetch: Option<NetworkFetch>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +325,9 @@ impl Registry {
                     .context("expected owner/repository")?;
                 slug(owner)?;
                 slug(short)?;
+            }
+            if let Some(fetch) = &repo.network_fetch {
+                fetch.argv()?;
             }
             let has_check = repo.check.first().is_some_and(|s| !s.is_empty());
             let has_steps = !repo.steps.is_empty()

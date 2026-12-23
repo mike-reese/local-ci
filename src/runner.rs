@@ -1,6 +1,8 @@
+mod isolation;
+
 use crate::config::{
-    atomic, builder_user_name, hash_file, read_json, root_owned, uid, ArtifactSpec, DeployRules,
-    Repo, BIN, DATA, ETC,
+    atomic, builder_user_name, digest, hash_file, root_owned, uid, ArtifactSpec, DeployRules,
+    NetworkFetch, Repo, BIN, DATA, ETC,
 };
 use crate::receipt::{Identity, Revision, Scope};
 use crate::{gc, vcs};
@@ -48,6 +50,8 @@ pub struct Request {
     pub pnpm: bool,
     #[serde(default)]
     pub incremental: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_fetch: Option<NetworkFetch>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -128,17 +132,21 @@ pub fn worker(job_id: u64) -> Result<()> {
     let dir = Path::new(DATA).join("jobs").join(job_id.to_string());
     let path = dir.join("request.json");
     root_owned(&path, false)?;
-    let req: Request = read_json(&path)?;
+    let bytes = fs::read(&path)?;
+    let req: Request = serde_json::from_slice(&bytes)?;
     ensure!(req.job_id == job_id, "wrong worker request");
+    if let Some(fetch) = &req.network_fetch {
+        fetch.check_helper()?;
+    }
+    let mut command = isolation::prepare(Path::new(DATA), &dir, &req)?;
     let jobs = affinity_jobs()?;
-    let mut command = sandbox(Path::new(DATA), &dir, &req.target, req.pnpm)?;
     success(
         command
             .arg(BIN)
             .arg("worker-steps")
             .arg(job_id.to_string())
             .arg(jobs.to_string())
-            .arg(hash_file(&path)?),
+            .arg(digest(&bytes)),
     )
 }
 
@@ -341,53 +349,8 @@ fn prepare_mountpoints(
     Ok(())
 }
 
-pub(crate) fn sandbox(data: &Path, dir: &Path, target: &Path, pnpm: bool) -> Result<Command> {
-    let targets = target
-        .parent()
-        .and_then(Path::parent)
-        .context("invalid CI target")?;
-    let paths = SandboxPaths::canonical();
-    let plan = plan_dependencies(data, &paths.out, pnpm)?;
-    prepare_mountpoints(&dir.join("out"), target, &paths.out, &plan)?;
-    let mut command = Command::new("/usr/bin/bwrap");
-    command
-        .args([
-            "--unshare-user",
-            "--unshare-pid",
-            "--die-with-parent",
-            "--bind",
-            "/",
-            "/",
-            "--dev-bind",
-            "/dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--tmpfs",
-        ])
-        .arg(targets);
-    command.args(["--tmpfs", "/run"]);
-    command
-        .arg("--dir")
-        .arg(&paths.root)
-        .arg("--bind")
-        .arg(dir.join("src"))
-        .arg(&paths.src)
-        .arg("--bind")
-        .arg(dir.join("out"))
-        .arg(&paths.out)
-        .arg("--bind")
-        .arg(target)
-        .arg(&paths.target)
-        .arg("--bind")
-        .arg(target.join("cargo-registry-src"))
-        .arg(&paths.cargo_registry_src);
-    for (src, dest) in &plan.ro_binds {
-        command.arg("--ro-bind").arg(src).arg(dest);
-    }
-    command.arg("--");
-    Ok(command)
-}
+#[cfg(test)]
+pub(crate) use isolation::{create_scratch, prepare, sandbox};
 
 pub fn worker_steps(job_id: u64, jobs: u64, request_digest: &str) -> Result<()> {
     let builder_user = builder_user_name();
@@ -397,13 +360,8 @@ pub fn worker_steps(job_id: u64, jobs: u64, request_digest: &str) -> Result<()> 
             && rustix::process::geteuid().as_raw() == uid(&builder_user)?,
         "invalid isolated worker"
     );
-    let dir = Path::new(DATA).join("jobs").join(job_id.to_string());
-    let path = dir.join("request.json");
-    let bytes = fs::read(path)?;
-    ensure!(
-        crate::config::digest(&bytes) == request_digest,
-        "worker request changed"
-    );
+    let bytes = fs::read(Path::new(WORK_ROOT).join("request.json"))?;
+    ensure!(digest(&bytes) == request_digest, "worker request changed");
     let req: Request = serde_json::from_slice(&bytes)?;
     ensure!(
         req.job_id == job_id
@@ -640,6 +598,7 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
         "missing mounted dependency store"
     );
     fs::create_dir_all(&paths.tmp)?;
+    fs::set_permissions(&paths.tmp, fs::Permissions::from_mode(0o700))?;
     fs::create_dir_all(paths.target.join("web-cache"))?;
     let inherited: BTreeMap<String, OsString> = std::env::vars_os()
         .filter_map(|(k, v)| k.into_string().ok().map(|k| (k, v)))
@@ -774,6 +733,7 @@ pub fn stage(
     let src = dir.join("src");
     let out = dir.join("out");
     fs::create_dir(&out)?;
+    isolation::create_scratch(&dir, builder)?;
     vcs::checkout(&vcs::mirror_path(data, &r.repo), &src, &r.sha)?;
     if r.scope == Scope::Landed {
         for reference in [crate::config::MAIN, "refs/remotes/origin/main"] {
@@ -820,6 +780,7 @@ pub fn stage(
         prior,
         pnpm: repo.pnpm,
         incremental: repo.incremental,
+        network_fetch: repo.network_fetch.clone(),
         env: repo.env.clone(),
         artifacts: repo.artifacts.clone(),
     };
@@ -844,20 +805,28 @@ pub fn unit(job: u64) -> String {
     format!("local-ci-runner@{job}.service")
 }
 
-fn scratch(data: &Path, job: u64) -> [PathBuf; 2] {
+fn scratch(data: &Path, job: u64) -> [PathBuf; 3] {
     let dir = data.join("jobs").join(job.to_string());
-    [dir.join("src"), dir.join("out")]
+    [dir.join("src"), dir.join("out"), dir.join("tmp")]
 }
 
 pub fn has_scratch(data: &Path, job: u64) -> Result<bool> {
-    let [src, out] = scratch(data, job);
-    Ok(src.try_exists()? || out.try_exists()?)
+    for path in scratch(data, job) {
+        match path.symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
 }
 
 pub fn cleanup(data: &Path, job: u64) -> Result<()> {
     for path in scratch(data, job) {
-        if path.try_exists()? {
-            fs::remove_dir_all(path)?;
+        match fs::remove_dir_all(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())

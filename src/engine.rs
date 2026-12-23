@@ -226,6 +226,9 @@ impl Engine {
         ensure!(owner != builder, "builder must not be owner");
         registry.check_sources(&registry.resolved_source_root()?)?;
         for repo in registry.repos.values() {
+            if let Some(fetch) = &repo.network_fetch {
+                fetch.check_helper()?;
+            }
             vcs::source_tip(repo, MAIN, Some(owner))?;
         }
         Self::open(
@@ -960,6 +963,7 @@ impl Engine {
             "repo": repo,
             "sha": tip,
             "policy_sha256": self.policy(cfg)?,
+            "network_fetch": cfg.network_fetch.is_some(),
             "workflow": cfg.workflow
         }))
     }

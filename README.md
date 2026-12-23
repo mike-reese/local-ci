@@ -47,7 +47,7 @@ Relative file names resolve under `--repo`. Review the file before running it. E
 The runtime separates trust boundaries across a root coordinator, unprivileged per-job workers, and immutable signed receipts.
 
 - **Root coordinator (`src/engine.rs`, `src/ipc.rs`).** Listens on a Unix domain socket (`/run/local-ci.sock`), authenticates peers with `SO_PEERCRED`, serializes active jobs to at most one running job per repository, maintains a contiguous `prior_sha` to `sha` landing journal on `refs/heads/main`, and reconciles interrupted jobs on restart.
-- **Unprivileged `bubblewrap` worker (`src/runner.rs`).** Runs under a dedicated unprivileged account (`local-ci` by default) and launches repository build steps inside `bwrap` with `--unshare-user`, `--unshare-pid`, and `--die-with-parent`. Every job mounts to canonical paths (`/tmp/ci/src`, `/tmp/ci/out`, `/tmp/ci/target`) so Cargo, `sccache`, and test caches stay invariant across job IDs and host target keys.
+- **Unprivileged `bubblewrap` worker (`src/runner.rs`).** Runs under a dedicated unprivileged account (`local-ci` by default) and launches build steps in private user, PID, IPC and network namespaces. The worker closes inherited nonstandard descriptors before launching `bwrap` and sets `--die-with-parent`. Every job mounts to canonical paths (`/tmp/ci/src`, `/tmp/ci/out`, `/tmp/ci/target`) so Cargo, `sccache`, and test caches stay invariant across job IDs and host target keys.
 - **Zero-copy read-only dependency stores (`src/runner.rs`).** Validates offline `cargo/registry/{index,cache}` and versioned `pnpm` stores against symlinks and non-regular files, then mounts them with `--ro-bind`. Unpacked `cargo/registry/src` persists inside the leased target directory while separate mounts hide peer repository targets and the host runtime directory.
 - **Ed25519 build receipts (`src/receipt.rs`).** Only the root coordinator holds the `0600` Ed25519 signing key (`ring`). Every finished job writes an immutable receipt via `persist_noclobber` that pins `(repo, scope, git_ref, sha, tree, prior_sha, run_id, attempt, policy_sha256, verdict, rust_sha256, web_sha256)`.
 - **Fail-closed deploy classification and artifact carry-forward (`src/runner.rs`, `src/engine.rs`).** When `prior_sha` has a root-signed sealed `passed` receipt under the same `policy_sha256`, `local-ci` omits `LOCAL_CI_FULL_GATE=1` and classifies the diff from the sealed tip as `nothing`, `web`, or `restart`. Any path outside configured `noop_prefixes`, `noop_suffixes`, or `web_prefixes` defaults to `restart`. Unchanged root-owned sealed artifacts carry forward monotonically without rebuilding.
@@ -99,6 +99,27 @@ The coordinator permits one active job per repository. Independent repositories 
 
 Older registries may contain a top-level `broker_socket` or repository `threads` and `memory_mib` fields. The reader accepts valid legacy values and discards them. Rewriting a registry removes those keys. Remove the corresponding environment override from older service configurations as well.
 
+### Offline builds and dependency fetching
+
+Registered builds, tests and packaging run with `bwrap --unshare-net` and `CARGO_NET_OFFLINE=true`. Provision the read-only dependency stores before starting a worker. A missing store fails the job. Direct checks still use the caller's environment and network.
+
+For a repository that needs additional downloads, the administrator can add one `network_fetch` argument array to that repository's table in the root-owned registry. For example, an installation with a trusted fetch helper could use the following entry.
+
+```toml
+[repos.app]
+path = "/srv/code/app"
+check = ["cargo", "test", "--locked"]
+network_fetch = ["/usr/local/libexec/local-ci-fetch", "--locked"]
+```
+
+Only the helper gets the worker's network. It runs before review and landed builds in a separate namespace with a clean environment, a read-only checkout at `LOCAL_CI_SOURCE_DIR=/tmp/ci/src`, and the leased target at `CARGO_TARGET_DIR=/tmp/ci/target`. It starts in a fresh `/tmp`. It cannot populate the shared read-only stores. A nonzero exit stops the job. The build starts with fresh scratch and no access to the helper's network.
+
+The helper must be a regular executable under `/usr`. The daemon and worker check that root owns the file and each parent directory, that only root has write access, and that the path contains no symlinks. Install and audit it separately. Treat the checkout and any previous target contents as untrusted data. Read only the required manifests, verify pinned downloads, and publish them atomically into the target. Never run project hooks, load project configuration as code or use a checkout script as the helper. The helper path and arguments contribute to this repository's policy digest. `local-ci doctor` reports whether the policy includes a fetch phase. There is no global network switch.
+
+Keep `/var/lib/local-ci/jobs` on the intended disk-backed volume. The worker checks ownership and permissions, rejects symlinks, and refuses scratch on another mount or on tmpfs or ramfs. Each phase gets a new private directory under `jobs/<id>/tmp`, mounted at `/tmp` with mode `0700`. The coordinator removes scratch on completion, failure or cancellation and reconciles interrupted jobs on restart. The host administrator is responsible for mounting and verifying the intended encrypted volume before starting the service. Workers require Linux support for `openat2` and `close_range` with `CLOSE_RANGE_CLOEXEC`.
+
+### Service settings
+
 The following environment variables configure paths and hooks.
 
 - `LOCAL_CI_SOURCE_ROOT` sets the allowed parent directory for registered checkouts.
@@ -127,7 +148,7 @@ The following environment variables configure paths and hooks.
 
 ## Quickstart
 
-Build and run the full test suite.
+Build and run the full test suite on Linux with `bubblewrap`, unprivileged user namespaces and a disk-backed Cargo target directory.
 
 ```sh
 cargo fmt --check
@@ -156,7 +177,8 @@ cargo run -- --help
 
 - `src/direct.rs` runs unsigned checks for `local-check` and `local-ci direct`.
 - `src/engine.rs` implements the coordinator ledger, landing journal, scheduling, reconciliation, and receipt lookup.
-- `src/runner.rs` implements `bubblewrap` sandbox planning, canonical environment generation, source mtime preservation, and artifact sealing.
+- `src/runner.rs` plans dependencies and canonical environments, preserves source mtimes and seals artifacts.
+- `src/runner/isolation.rs` creates private scratch and constructs separate fetch and build sandboxes.
 - `src/receipt.rs` implements Ed25519 receipt signing and verification.
 - `src/gc.rs` implements `flock`-leased target caching and disk budget pruning.
 - `src/ipc.rs` implements the Unix socket protocol and `SO_PEERCRED` authentication.

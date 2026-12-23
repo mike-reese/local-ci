@@ -31,6 +31,12 @@ fn owner() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+fn job_fixture_dir() -> Result<TempDir> {
+    let test_binary = std::env::current_exe()?;
+    let target = test_binary.parent().context("missing test target")?;
+    Ok(tempfile::tempdir_in(target)?)
+}
+
 fn key() -> Ed25519KeyPair {
     Ed25519KeyPair::from_seed_unchecked(&[17; 32]).unwrap()
 }
@@ -98,6 +104,7 @@ fn sample_repo(name: &str, repo_path: PathBuf) -> Repo {
         check: vec!["/usr/bin/test".into(), "-f".into(), "content".into()],
         pnpm: false,
         incremental: false,
+        network_fetch: None,
         env: BTreeMap::new(),
         artifacts: None,
         publish: None,
@@ -207,7 +214,7 @@ fn source(dir: &Path) -> Result<()> {
 
 impl Fixture {
     fn new(name: &str) -> Result<Self> {
-        let root = tempfile::tempdir()?;
+        let root = job_fixture_dir()?;
         let data = root.path().join("data");
         let repo_path = root.path().join("repo");
         for dir in ["jobs", "cache/targets", "receipts", "mirrors"] {
@@ -1688,8 +1695,10 @@ fn restart_cleans_superseded_running_review_once() -> Result<()> {
     vcs::git(&f.source, &["update-ref", "refs/heads/topic", MAIN])?;
     let next = f.client.submit(f.query("topic")?, false)?;
     assert!(dir.join("src").exists() && dir.join("out").exists());
+    fs::write(dir.join("tmp/interrupted"), b"partial")?;
     drop(lease);
     f.reopen()?;
+    assert!(!dir.join("tmp").exists());
     assert!(!dir.join("src").exists() && !dir.join("out").exists());
     assert!(dir.join("request.json").is_file());
     let again = f.reopen()?;
@@ -2653,7 +2662,7 @@ fn property_sandbox_and_env_are_invariant_across_jobs_and_host_paths() -> Result
         }
     }
 
-    let root = tempfile::tempdir()?;
+    let root = job_fixture_dir()?;
     let data = root.path().join("data");
     let lock_src = root.path().join("lock-src");
     let lock_src_changed = root.path().join("lock-src-changed");
@@ -2733,6 +2742,8 @@ fn property_sandbox_and_env_are_invariant_across_jobs_and_host_paths() -> Result
         for dir in [&job_a_dir, &job_b_dir] {
             fs::create_dir_all(dir.join("src"))?;
             fs::create_dir_all(dir.join("out"))?;
+            runner::create_scratch(dir, owner())?;
+            fs::write(dir.join("request.json"), "{}")?;
         }
         fs::create_dir_all(&target_a)?;
         fs::create_dir_all(&target_b)?;
@@ -2799,7 +2810,7 @@ fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> 
     {
         return Ok(());
     }
-    let root = tempfile::tempdir()?;
+    let root = job_fixture_dir()?;
     let data = root.path().join("data");
     let deps = data.join("cache/dependencies");
     for rel in [
@@ -2862,6 +2873,8 @@ fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> 
             format!("/tmp/local-ci-{job_id}-sccache.sock").into(),
         );
         let env = runner::step_env(&canonical, &rev, 2, &inherited, false, true, &extra);
+        runner::create_scratch(&job_dir, owner())?;
+        fs::write(job_dir.join("request.json"), "{}")?;
         let mut cmd = runner::sandbox(&data, &job_dir, &target, true)?;
         cmd.env_clear().envs(&env).args([
             "/usr/bin/bash",
@@ -2967,6 +2980,8 @@ fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> 
             let mut inherited = BTreeMap::new();
             inherited.insert("RUSTUP_HOME".into(), live_rustup.as_os_str().to_owned());
             let env = runner::step_env(&canonical, &rev, 2, &inherited, false, false, &extra);
+            runner::create_scratch(&job_dir, owner())?;
+            fs::write(job_dir.join("request.json"), "{}")?;
             let mut cmd = runner::sandbox(
                 Path::new("/var/lib/local-ci"),
                 &job_dir,
@@ -3007,6 +3022,7 @@ fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> 
                     .is_some_and(|n| n.starts_with("cfg-if-"))),
             "expected unpacked cfg-if to persist in target/cargo-registry-src"
         );
+        eprintln!("Offline Cargo compiled cfg-if {ver} in job 211 and reused it in job 977.");
     }
     Ok(())
 }
@@ -3183,4 +3199,284 @@ fn classify_deploy_paths_matches_fail_closed_rules() {
     );
     assert_eq!(classify_deploy_paths(["Cargo.toml"], &rules), Restart);
     assert_eq!(classify_deploy_paths(["unknown/file.txt"], &rules), Restart);
+}
+
+#[test]
+fn network_fetch_is_explicit_and_only_changes_the_authorized_repository_policy() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let mut cfg = f.engine.registry.clone();
+    let mut other = cfg.repo("example")?.clone();
+    other.path = f.root.path().join("second");
+    cfg.repos.insert("second".into(), other);
+    assert_eq!(f.engine.doctor("example")?["network_fetch"], false);
+    let old_policy = f.engine.policy(cfg.repo("example")?)?;
+    let other_policy = f.engine.policy(cfg.repo("second")?)?;
+    let original = toml::to_string(&cfg)?;
+    for invalid in [
+        format!("network_fetch = [\"/usr/bin/true\"]\n{original}"),
+        format!("network = true\n{original}"),
+        original.replace("[repos.example]", "[repos.example]\nnetwork_fetch = []"),
+        original.replace(
+            "[repos.example]",
+            "[repos.example]\nnetwork_fetch = [\"./fetch\"]",
+        ),
+        original.replace(
+            "[repos.example]",
+            "[repos.example]\nnetwork_fetch = [\"/usr/../tmp/helper\"]",
+        ),
+        original.replace(
+            "[repos.example]",
+            "[repos.example]\nnetwork_fetch = [\"/tmp/ci/src/fetch\"]",
+        ),
+    ] {
+        fs::write(&f.config, invalid)?;
+        assert!(Registry::read(&f.config).is_err());
+    }
+    let updated = original.replace(
+        "[repos.example]",
+        "[repos.example]\nnetwork_fetch = [\"/usr/bin/true\", \"--locked\"]",
+    );
+    fs::write(&f.config, &updated)?;
+    let cfg = Registry::read(&f.config)?;
+    let new_policy = f.engine.policy(cfg.repo("example")?)?;
+    assert_ne!(old_policy, new_policy);
+    assert_eq!(other_policy, f.engine.policy(cfg.repo("second")?)?);
+    assert!(cfg.repo("second")?.network_fetch.is_none());
+    fs::write(&f.config, updated.replace("--locked", "--changed"))?;
+    assert_ne!(
+        new_policy,
+        f.engine
+            .policy(Registry::read(&f.config)?.repo("example")?)?
+    );
+    Ok(())
+}
+
+fn fetch_job(f: &Fixture, args: Vec<String>) -> Result<(Engine, Job)> {
+    let mut cfg = f.engine.registry.clone();
+    cfg.repos.get_mut(&f.name).unwrap().network_fetch = Some(serde_json::from_value(json!(args))?);
+    cfg.validate()?;
+    let engine = Engine::open(&f.data, cfg, key(), None, owner(), "engine".into())?;
+    let query = f.query("main")?;
+    f.publish(&engine, &query, true)?;
+    let job = engine.claim(&f.name)?.context("missing fetch job")?;
+    assert_eq!(engine.doctor(&f.name)?["network_fetch"], true);
+    assert_eq!(
+        job.identity.revision.policy_sha256,
+        engine.policy(engine.registry.repo(&f.name)?)?
+    );
+    Ok((engine, job))
+}
+
+#[test]
+fn only_dependency_fetch_reaches_the_listener_and_build_uses_fresh_disk_scratch() -> Result<()> {
+    use rustix::io::{fcntl_dupfd_cloexec, fcntl_setfd, FdFlags};
+    use std::net::TcpListener;
+
+    let f = Fixture::new("example")?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port().to_string();
+    let host = tempfile::tempdir()?;
+    let socket = host.path().join("peer.sock");
+    let _peer = UnixListener::bind(&socket)?;
+    let inherited = fcntl_dupfd_cloexec(&listener, 96)?;
+    let fd = inherited.as_raw_fd().to_string();
+    let fetch = vec![
+        "/usr/bin/bash".into(),
+        "-euc".into(),
+        r#"
+        test "$PWD" = /tmp
+        test "$LOCAL_CI_SOURCE_DIR" = /tmp/ci/src
+        test ! -e /tmp/ci/out
+        test ! -e /proc/self/fd/"$2"
+        test ! -e "$3"
+        test "$(stat -c %a /tmp)" = 700
+        if (echo changed >"$LOCAL_CI_SOURCE_DIR/content") 2>/dev/null; then exit 1; fi
+        readlink /proc/self/ns/net >"$CARGO_TARGET_DIR/fetch.net"
+        touch /tmp/fetch-only
+        echo connected >"/dev/tcp/127.0.0.1/$1"
+        "#
+        .into(),
+        "fetch".into(),
+        port.clone(),
+        fd.clone(),
+        socket.to_string_lossy().into_owned(),
+    ];
+    let (engine, job) = fetch_job(&f, fetch)?;
+    let dir = f.data.join("jobs").join(job.job_id.to_string());
+    engine.run_job(&job, |_| {
+        let req: runner::Request = read_json(&dir.join("request.json"))?;
+        assert!(req.network_fetch.is_some());
+        fcntl_setfd(&inherited, FdFlags::empty())?;
+        let mut cmd = runner::prepare(&f.data, &dir, &req)?;
+        let (mut peer, _) = listener.accept()?;
+        let mut message = String::new();
+        peer.read_to_string(&mut message)?;
+        assert_eq!(message, "connected\n");
+        assert!(dir.join("tmp/fetch/fetch-only").is_file());
+        let fetch_net = fs::read_to_string(req.target.join("fetch.net"))?;
+        assert_eq!(
+            fetch_net.trim(),
+            fs::read_link("/proc/self/ns/net")?.to_string_lossy()
+        );
+        let output = cmd
+            .args([
+                "/usr/bin/bash",
+                "-euc",
+                r#"
+            test ! -e /tmp/fetch-only
+            test ! -e /proc/self/fd/"$2"
+            test ! -e "$3"
+            test "$(stat -c %a /tmp)" = 700
+            test "$(stat -c %d /tmp)" = "$(stat -c %d /tmp/ci/out)"
+            test "$(cat /tmp/ci/src/content)" = v2
+            test -s /tmp/ci/request.json
+            if (echo changed >/tmp/ci/request.json) 2>/dev/null; then exit 1; fi
+            if touch /run/marker 2>/dev/null; then exit 1; fi
+            if (echo unexpected >"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then exit 1; fi
+            touch /tmp/build-only
+            readlink /proc/self/ns/net
+            "#,
+                "build",
+                &port,
+                &fd,
+                &socket.to_string_lossy(),
+            ])
+            .output()?;
+        drop(inherited);
+        ensure!(
+            output.status.success(),
+            "offline build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let build_net = String::from_utf8(output.stdout)?;
+        assert_ne!(fetch_net.trim(), build_net.trim());
+        assert!(dir.join("tmp/build/build-only").is_file());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        eprintln!(
+            "Fetch {} reached the listener. Build {} could not connect.",
+            fetch_net.trim(),
+            build_net.trim()
+        );
+        Ok(())
+    })?;
+    assert!(!runner::has_scratch(&f.data, job.job_id)?);
+    let proof = engine
+        .lookup(&f.query("main")?)?
+        .context("missing receipt")?;
+    assert_eq!(proof.job.state, State::Passed);
+    proof
+        .receipt
+        .unwrap()
+        .verify(key().public_key().as_ref(), &job.identity, false)?;
+    Ok(())
+}
+
+#[test]
+fn failed_fetch_never_starts_a_build_and_removes_partial_scratch() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let (engine, job) = fetch_job(
+        &f,
+        vec![
+            "/usr/bin/bash".into(),
+            "-ec".into(),
+            "touch /tmp/partial; exit 17".into(),
+        ],
+    )?;
+    let dir = f.data.join("jobs").join(job.job_id.to_string());
+    engine.run_job(&job, |_| {
+        let req: runner::Request = read_json(&dir.join("request.json"))?;
+        let error = runner::prepare(&f.data, &dir, &req).unwrap_err();
+        assert!(dir.join("tmp/fetch/partial").is_file());
+        assert!(!dir.join("tmp/build").exists());
+        Err(error)
+    })?;
+    assert!(!runner::has_scratch(&f.data, job.job_id)?);
+    let proof = engine
+        .lookup(&f.query("main")?)?
+        .context("missing failure")?;
+    assert_eq!(proof.job.state, State::Failed);
+    assert_eq!(proof.receipt.unwrap().payload.verdict, Verdict::Failed);
+    Ok(())
+}
+
+#[test]
+fn cancelled_build_reaps_descendants_and_releases_scratch_and_target() -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let f = Fixture::new("example")?;
+    let job = f.claim("main")?;
+    let dir = f.data.join("jobs").join(job.job_id.to_string());
+    f.engine.run_job(&job, |_| {
+        let req: runner::Request = read_json(&dir.join("request.json"))?;
+        assert!(req.network_fetch.is_none());
+        let mut cmd = runner::prepare(&f.data, &dir, &req)?;
+        assert!(cmd.get_args().any(|s| s == "--unshare-net"));
+        let mut child = cmd.args([
+            "/usr/bin/bash", "-ec",
+            r#"touch /tmp/in-progress; setsid /usr/bin/bash -c 'echo ready; sleep 1; echo escaped' & wait"#,
+        ]).stdout(Stdio::piped()).spawn()?;
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut message = String::new();
+        out.read_line(&mut message)?;
+        assert_eq!(message.trim(), "ready");
+        child.kill()?;
+        assert!(!child.wait()?.success());
+        assert_eq!(out.read_line(&mut message)?, 0, "detached descendant survived");
+        assert!(dir.join("tmp/build/in-progress").exists());
+        Err(anyhow!("worker cancelled"))
+    })?;
+    assert!(!runner::has_scratch(&f.data, job.job_id)?);
+    runner::cleanup(&f.data, job.job_id)?;
+    let req: runner::Request = read_json(&dir.join("request.json"))?;
+    let _lease = gc::acquire(&req.target)?;
+    assert_eq!(f.status()?["state"], "failed");
+    Ok(())
+}
+
+#[test]
+fn scratch_refuses_shared_or_substituted_paths_and_cleanup_preserves_foreign_data() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let job = f.claim("main")?;
+    let dir = f.data.join("jobs").join(job.job_id.to_string());
+    let foreign = f.root.path().join("foreign");
+    fs::create_dir(&foreign)?;
+    fs::write(foreign.join("keep"), b"untouched")?;
+    f.engine.run_job(&job, |_| {
+        let req: runner::Request = read_json(&dir.join("request.json"))?;
+        let tmp = dir.join("tmp");
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        assert!(runner::prepare(&f.data, &dir, &req).is_err());
+        fs::remove_dir(&tmp)?;
+        std::os::unix::fs::symlink(&foreign, &tmp)?;
+        let error = runner::prepare(&f.data, &dir, &req).unwrap_err();
+        assert!(!foreign.join("build").exists());
+        Err(error)
+    })?;
+    assert_eq!(fs::read(foreign.join("keep"))?, b"untouched");
+    assert!(!runner::has_scratch(&f.data, job.job_id)?);
+    std::os::unix::fs::symlink(foreign.join("absent"), dir.join("tmp"))?;
+    assert!(runner::has_scratch(&f.data, job.job_id)?);
+    runner::cleanup(&f.data, job.job_id)?;
+    assert!(!runner::has_scratch(&f.data, job.job_id)?);
+    assert_eq!(f.status()?["state"], "failed");
+    Ok(())
+}
+
+#[test]
+fn worker_refuses_memory_backed_job_scratch() -> Result<()> {
+    let shm = Path::new("/dev/shm");
+    if !shm.is_dir() || rustix::fs::statfs(shm)?.f_type != libc::TMPFS_MAGIC {
+        return Ok(());
+    }
+    let f = Fixture::new("example")?;
+    let dir = tempfile::tempdir_in(shm)?;
+    runner::create_scratch(dir.path(), owner())?;
+    let target = f.data.join("cache/targets/example").join("b".repeat(64));
+    let error = runner::sandbox(&f.data, dir.path(), &target, false).unwrap_err();
+    assert!(error.to_string().contains("requires disk storage"));
+    assert!(!dir.path().join("tmp/build").exists());
+    Ok(())
 }

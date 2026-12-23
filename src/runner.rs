@@ -1,19 +1,17 @@
 use crate::config::{
-    atomic, broker_socket_path, builder_user_name, hash_file, read_json, root_owned, uid,
-    ArtifactSpec, DeployRules, Repo, BIN, DATA, ETC,
+    atomic, builder_user_name, hash_file, read_json, root_owned, uid, ArtifactSpec, DeployRules,
+    Repo, BIN, DATA, ETC,
 };
 use crate::receipt::{Identity, Revision, Scope};
 use crate::{gc, vcs};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{chown, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,12 +48,6 @@ pub struct Request {
     pub pnpm: bool,
     #[serde(default)]
     pub incremental: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub threads: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_mib: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub broker_socket: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,38 +109,10 @@ pub fn steps(repo: &Repo, id: &Identity) -> Vec<Vec<String>> {
     raw.iter().map(|step| expand_step(step, r)).collect()
 }
 
-pub(crate) fn grant(
-    path: &Path,
-    repo: &str,
-    requested_threads: Option<usize>,
-    requested_memory_mib: Option<u64>,
-) -> Result<(UnixStream, u64)> {
-    let mut stream = UnixStream::connect(path).context("connecting to the compute broker")?;
-    let avail = std::thread::available_parallelism()?.get();
-    let threads = requested_threads
-        .map(|t| t.min(avail))
-        .unwrap_or_else(|| avail.min(4))
-        .max(1);
-    let memory_mib = requested_memory_mib.unwrap_or(4_096);
-    writeln!(
-        stream,
-        "{}",
-        json!({"op":"acquire","threads":threads,"memory_mib":memory_mib,"label":format!("local-ci/{repo}")})
-    )?;
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line)?;
-    let grant: serde_json::Value = serde_json::from_str(&line)?;
-    let jobs = grant["granted_threads"]
-        .as_u64()
-        .context("missing broker grant")?;
-    ensure!(
-        grant["role"] == "ci"
-            && jobs > 0
-            && jobs <= threads as u64
-            && grant["granted_memory_mib"].as_u64().is_some_and(|v| v > 0),
-        "invalid CI lease"
-    );
-    Ok((stream, jobs))
+pub(crate) fn affinity_jobs() -> Result<u64> {
+    let cpus = rustix::thread::sched_getaffinity(None).context("reading worker CPU affinity")?;
+    ensure!(cpus.count() > 0, "empty worker CPU affinity");
+    Ok(u64::from(cpus.count()))
 }
 
 pub fn worker(job_id: u64) -> Result<()> {
@@ -166,26 +130,8 @@ pub fn worker(job_id: u64) -> Result<()> {
     root_owned(&path, false)?;
     let req: Request = read_json(&path)?;
     ensure!(req.job_id == job_id, "wrong worker request");
-    let broker_sock = req.broker_socket.clone().unwrap_or_else(broker_socket_path);
-    let (_permit, jobs) = if broker_sock.exists() {
-        let (stream, granted) = grant(
-            &broker_sock,
-            &req.identity.revision.repo,
-            req.threads,
-            req.memory_mib,
-        )?;
-        (Some(stream), granted)
-    } else {
-        let avail = std::thread::available_parallelism()?.get();
-        let jobs = req
-            .threads
-            .map(|t| t.min(avail))
-            .unwrap_or_else(|| avail.min(4))
-            .max(1) as u64;
-        (None, jobs)
-    };
-    let broker_dir = broker_sock.parent();
-    let mut command = sandbox(Path::new(DATA), &dir, &req.target, req.pnpm, broker_dir)?;
+    let jobs = affinity_jobs()?;
+    let mut command = sandbox(Path::new(DATA), &dir, &req.target, req.pnpm)?;
     success(
         command
             .arg(BIN)
@@ -395,13 +341,7 @@ fn prepare_mountpoints(
     Ok(())
 }
 
-pub(crate) fn sandbox(
-    data: &Path,
-    dir: &Path,
-    target: &Path,
-    pnpm: bool,
-    broker_dir: Option<&Path>,
-) -> Result<Command> {
+pub(crate) fn sandbox(data: &Path, dir: &Path, target: &Path, pnpm: bool) -> Result<Command> {
     let targets = target
         .parent()
         .and_then(Path::parent)
@@ -426,9 +366,7 @@ pub(crate) fn sandbox(
             "--tmpfs",
         ])
         .arg(targets);
-    if let Some(dir) = broker_dir.filter(|d| d.is_dir()) {
-        command.arg("--tmpfs").arg(dir);
-    }
+    command.args(["--tmpfs", "/run"]);
     command
         .arg("--dir")
         .arg(&paths.root)
@@ -454,7 +392,9 @@ pub(crate) fn sandbox(
 pub fn worker_steps(job_id: u64, jobs: u64, request_digest: &str) -> Result<()> {
     let builder_user = builder_user_name();
     ensure!(
-        job_id > 0 && jobs > 0 && rustix::process::geteuid().as_raw() == uid(&builder_user)?,
+        job_id > 0
+            && jobs == affinity_jobs()?
+            && rustix::process::geteuid().as_raw() == uid(&builder_user)?,
         "invalid isolated worker"
     );
     let dir = Path::new(DATA).join("jobs").join(job_id.to_string());
@@ -827,7 +767,6 @@ pub fn stage(
     repo: &Repo,
     builder: u32,
     prior: PriorSeal,
-    broker_socket: Option<PathBuf>,
 ) -> Result<(PathBuf, gc::Lease)> {
     let dir = data.join("jobs").join(job.to_string());
     fs::create_dir(&dir)?;
@@ -881,9 +820,6 @@ pub fn stage(
         prior,
         pnpm: repo.pnpm,
         incremental: repo.incremental,
-        threads: repo.threads,
-        memory_mib: repo.memory_mib,
-        broker_socket,
         env: repo.env.clone(),
         artifacts: repo.artifacts.clone(),
     };

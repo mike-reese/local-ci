@@ -48,7 +48,7 @@ The runtime separates trust boundaries across a root coordinator, unprivileged p
 
 - **Root coordinator (`src/engine.rs`, `src/ipc.rs`).** Listens on a Unix domain socket (`/run/local-ci.sock`), authenticates peers with `SO_PEERCRED`, serializes active jobs to at most one running job per repository, maintains a contiguous `prior_sha` to `sha` landing journal on `refs/heads/main`, and reconciles interrupted jobs on restart.
 - **Unprivileged `bubblewrap` worker (`src/runner.rs`).** Runs under a dedicated unprivileged account (`local-ci` by default) and launches repository build steps inside `bwrap` with `--unshare-user`, `--unshare-pid`, and `--die-with-parent`. Every job mounts to canonical paths (`/tmp/ci/src`, `/tmp/ci/out`, `/tmp/ci/target`) so Cargo, `sccache`, and test caches stay invariant across job IDs and host target keys.
-- **Zero-copy read-only dependency stores (`src/runner.rs`).** Validates offline `cargo/registry/{index,cache}` and versioned `pnpm` stores against symlinks and non-regular files, then mounts them with `--ro-bind`. Unpacked `cargo/registry/src` persists inside the leased target directory while `--tmpfs` hides peer repository targets and the compute broker directory.
+- **Zero-copy read-only dependency stores (`src/runner.rs`).** Validates offline `cargo/registry/{index,cache}` and versioned `pnpm` stores against symlinks and non-regular files, then mounts them with `--ro-bind`. Unpacked `cargo/registry/src` persists inside the leased target directory while separate mounts hide peer repository targets and the host runtime directory.
 - **Ed25519 build receipts (`src/receipt.rs`).** Only the root coordinator holds the `0600` Ed25519 signing key (`ring`). Every finished job writes an immutable receipt via `persist_noclobber` that pins `(repo, scope, git_ref, sha, tree, prior_sha, run_id, attempt, policy_sha256, verdict, rust_sha256, web_sha256)`.
 - **Fail-closed deploy classification and artifact carry-forward (`src/runner.rs`, `src/engine.rs`).** When `prior_sha` has a root-signed sealed `passed` receipt under the same `policy_sha256`, `local-ci` omits `LOCAL_CI_FULL_GATE=1` and classifies the diff from the sealed tip as `nothing`, `web`, or `restart`. Any path outside configured `noop_prefixes`, `noop_suffixes`, or `web_prefixes` defaults to `restart`. Unchanged root-owned sealed artifacts carry forward monotonically without rebuilding.
 - **Receipt-gated publishing (`src/deploy.rs`).** Verifies a passing receipt for the exact scope and commit before invoking a repository's configured publish command against root-owned sealed outputs. A `review` receipt authorizes `--preview` only and never authorizes `--production`.
@@ -64,15 +64,12 @@ Repositories and policies live in a TOML registry (`~/.config/local-ci/repos.tom
 source_root = "/srv/code"
 owner_user = "ci-owner"
 builder_user = "local-ci"
-broker_socket = "/run/local-ci-broker/broker.sock"
 
 [repos.app]
 path = "/srv/code/app"
 github = "acme/app"
 pnpm = true
 incremental = true
-threads = 8
-memory_mib = 12288
 max_bytes = 21474836480
 steps = [
 	["pnpm", "--dir", "web", "install", "--frozen-lockfile", "--offline"],
@@ -98,11 +95,14 @@ noop_suffixes = [".md"]
 web_prefixes = ["web/"]
 ```
 
-You can override paths and pluggable hooks with environment variables:
+The coordinator permits one active job per repository. Independent repositories can run concurrently. Each worker reads its Linux CPU affinity and passes the number of allowed CPUs to Cargo, Rust tests and `LOCAL_CI_JOBS`. Linux handles contention. Target directory locks still protect builds from concurrent pruning.
+
+Older registries may contain a top-level `broker_socket` or repository `threads` and `memory_mib` fields. The reader accepts valid legacy values and discards them. Rewriting a registry removes those keys. Remove the corresponding environment override from older service configurations as well.
+
+The following environment variables configure paths and hooks.
 
 - `LOCAL_CI_SOURCE_ROOT` sets the allowed parent directory for registered checkouts.
 - `LOCAL_CI_OWNER_USER` and `LOCAL_CI_BUILDER_USER` select the socket client and unprivileged worker accounts.
-- `LOCAL_CI_BROKER_SOCKET` points the worker to an optional compute broker Unix socket.
 - `LOCAL_CI_ESCALATE_CMD` sets the default executable invoked by `local-ci escalate`.
 - `LOCAL_CI_POST_GREEN_HOOK` runs an optional hook when `local-ci watch` observes a passing landed build on `refs/heads/main`.
 - `LOCAL_CI_POST_MERGE_GC_UNIT` and `LOCAL_CI_SKIP_POST_MERGE_GC` configure or disable the non-blocking post-merge systemd user GC trigger.

@@ -848,7 +848,6 @@ impl Engine {
         ensure!(self.valid(r, false)?, "stale build request");
         let repo = self.registry.repo(&r.repo)?;
         let prior = self.prior_seal(r);
-        let broker_socket = Some(self.registry.resolved_broker_socket());
         let (dir, lease) = {
             let _guard = self.admission[&r.repo].lock().unwrap();
             runner::stage(
@@ -858,7 +857,6 @@ impl Engine {
                 repo,
                 self.builder,
                 prior.clone(),
-                broker_socket,
             )?
         };
         let result = launch(job.job_id);

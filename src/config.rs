@@ -15,7 +15,6 @@ pub const SOCKET: &str = "/run/local-ci.sock";
 pub const BIN: &str = "/usr/local/lib/local-ci/local-ci";
 pub const MAIN: &str = "refs/heads/main";
 pub const DEFAULT_BUILDER_USER: &str = "local-ci";
-pub const DEFAULT_BROKER_SOCKET: &str = "/run/local-ci-broker/broker.sock";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,8 +25,6 @@ pub struct Registry {
     pub owner_user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_user: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub broker_socket: Option<PathBuf>,
     pub repos: BTreeMap<String, Repo>,
 }
 
@@ -144,10 +141,6 @@ pub struct Repo {
     pub pnpm: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub incremental: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub threads: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,13 +191,6 @@ pub fn builder_user_name() -> String {
         .unwrap_or_else(|| DEFAULT_BUILDER_USER.to_owned())
 }
 
-pub fn broker_socket_path() -> PathBuf {
-    std::env::var_os("LOCAL_CI_BROKER_SOCKET")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_BROKER_SOCKET))
-}
-
 impl Registry {
     pub fn resolved_source_root(&self) -> Result<PathBuf> {
         if let Some(root) = &self.source_root {
@@ -233,12 +219,6 @@ impl Registry {
             .unwrap_or_else(builder_user_name)
     }
 
-    pub fn resolved_broker_socket(&self) -> PathBuf {
-        self.broker_socket
-            .clone()
-            .unwrap_or_else(broker_socket_path)
-    }
-
     pub fn check_sources(&self, root: &Path) -> Result<()> {
         for repo in self.repos.values() {
             ensure!(
@@ -253,8 +233,32 @@ impl Registry {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        let cfg: Self =
-            toml::from_str(&fs::read_to_string(path).with_context(|| path.display().to_string())?)?;
+        let text = fs::read_to_string(path).with_context(|| path.display().to_string())?;
+        let mut registry: toml::Table = toml::from_str(&text)?;
+        // Accept only the retired settings from older registries. They never
+        // enter a worker request, a policy hash or a rewritten registry.
+        if let Some(socket) = registry.remove("broker_socket") {
+            ensure!(
+                socket.as_str().is_some_and(|s| Path::new(s).is_absolute()),
+                "broker_socket must be an absolute path"
+            );
+        }
+        if let Some(repos) = registry
+            .get_mut("repos")
+            .and_then(toml::Value::as_table_mut)
+        {
+            for repo in repos
+                .iter_mut()
+                .filter_map(|(_, value)| value.as_table_mut())
+            {
+                for key in ["threads", "memory_mib"] {
+                    if let Some(value) = repo.remove(key) {
+                        ensure!(value.as_integer().is_some_and(|n| n >= 0), "invalid {key}");
+                    }
+                }
+            }
+        }
+        let cfg: Self = registry.try_into()?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -262,9 +266,6 @@ impl Registry {
     pub fn validate(&self) -> Result<()> {
         if let Some(root) = &self.source_root {
             ensure!(root.is_absolute(), "source_root must be an absolute path");
-        }
-        if let Some(sock) = &self.broker_socket {
-            ensure!(sock.is_absolute(), "broker_socket must be an absolute path");
         }
         for (name, repo) in &self.repos {
             slug(name)?;

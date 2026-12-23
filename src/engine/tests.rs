@@ -98,8 +98,6 @@ fn sample_repo(name: &str, repo_path: PathBuf) -> Repo {
         check: vec!["/usr/bin/test".into(), "-f".into(), "content".into()],
         pnpm: false,
         incremental: false,
-        threads: None,
-        memory_mib: None,
         env: BTreeMap::new(),
         artifacts: None,
         publish: None,
@@ -120,8 +118,6 @@ fn sample_repo(name: &str, repo_path: PathBuf) -> Repo {
             ];
             repo.pnpm = true;
             repo.incremental = true;
-            repo.threads = Some(10);
-            repo.memory_mib = Some(14_336);
             repo.artifacts = Some(app_artifacts());
         }
         "web-site" => {
@@ -913,7 +909,6 @@ fn landed_worker_without_prior_pass_sets_full_gate_env() -> Result<()> {
         repo,
         owner(),
         runner::PriorSeal::default(),
-        None,
     )?;
     let mut request: runner::Request = read_json(&dir.join("request.json"))?;
     request.steps = vec![vec![
@@ -1178,35 +1173,54 @@ fn symlink_and_hardlinked_artifacts_cannot_be_sealed() -> Result<()> {
 }
 
 #[test]
-fn compute_lease_is_held_and_rejects_non_ci_grants() -> Result<()> {
-    use std::io::{BufRead, BufReader};
-    let dir = tempfile::tempdir()?;
-    let fd = File::open(dir.path())?;
-    let socket = PathBuf::from(format!("/proc/self/fd/{}/broker.sock", fd.as_raw_fd()));
-    let listener = UnixListener::bind(&socket)?;
-    let server = std::thread::spawn(move || -> Result<()> {
-        for role in ["ci", "agent_build"] {
-            let (mut peer, _) = listener.accept()?;
-            let mut line = String::new();
-            BufReader::new(&peer).read_line(&mut line)?;
-            let req: Value = serde_json::from_str(&line)?;
-            assert_eq!(req["op"], "acquire");
-            assert_eq!(req["label"], "local-ci/service");
-            writeln!(
-                peer,
-                "{}",
-                json!({"granted_threads":1,"granted_memory_mib":1024,"role":role,"throttled":false})
-            )?;
-            assert_eq!(peer.read(&mut [0; 1])?, 0);
-        }
+fn worker_width_tracks_the_calling_threads_kernel_affinity() -> Result<()> {
+    use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
+
+    let allowed = sched_getaffinity(None)?;
+    assert_eq!(runner::affinity_jobs()?, u64::from(allowed.count()));
+    let first = (0..CpuSet::MAX_CPU)
+        .find(|&cpu| allowed.is_set(cpu))
+        .context("empty CPU affinity")?;
+    std::thread::spawn(move || -> Result<()> {
+        let mut one = CpuSet::new();
+        one.set(first);
+        sched_setaffinity(None, &one)?;
+        assert_eq!(runner::affinity_jobs()?, 1);
         Ok(())
-    });
-    let (lease, jobs) = runner::grant(&socket, "service", Some(2), Some(2048))?;
-    assert_eq!(jobs, 1);
-    assert!(!server.is_finished());
-    drop(lease);
-    assert!(runner::grant(&socket, "service", Some(2), Some(2048)).is_err());
-    server.join().unwrap()?;
+    })
+    .join()
+    .unwrap()?;
+    assert_eq!(runner::affinity_jobs()?, u64::from(allowed.count()));
+    Ok(())
+}
+
+#[test]
+fn older_registry_settings_are_validated_and_retired_at_read_time() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let legacy = format!(
+        "broker_socket = \"/run/unused.sock\"\n[repos.example]\npath = {:?}\ncheck = [\"true\"]\nthreads = 1\nmemory_mib = 512\n",
+        f.source
+    );
+    fs::write(&f.config, &legacy)?;
+    let cfg = Registry::read(&f.config)?;
+    let normalized = toml::to_string(&cfg)?;
+    for key in ["broker_socket", "threads", "memory_mib"] {
+        assert!(!normalized.contains(key));
+    }
+    fs::write(&f.config, &normalized)?;
+    assert_eq!(
+        f.engine.policy(cfg.repo("example")?)?,
+        f.engine
+            .policy(Registry::read(&f.config)?.repo("example")?)?
+    );
+    for bad in [
+        legacy.replace("/run/", "relative/"),
+        legacy.replace("threads = 1", "threads = -1"),
+        legacy.replace("memory_mib", "unknown"),
+    ] {
+        fs::write(&f.config, bad)?;
+        assert!(Registry::read(&f.config).is_err());
+    }
     Ok(())
 }
 
@@ -1360,7 +1374,7 @@ fn disjoint_repositories_run_concurrently_with_private_targets() -> Result<()> {
                 "missing distinct concurrent targets"
             );
             let job_dir = f.data.join("jobs").join(number.to_string());
-            let mut isolated = runner::sandbox(&f.data, &job_dir, &req.target, false, None)?;
+            let mut isolated = runner::sandbox(&f.data, &job_dir, &req.target, false)?;
             let argv: Vec<std::ffi::OsString> =
                 isolated.get_args().map(|a| a.to_os_string()).collect();
             let targets_root = req
@@ -1670,7 +1684,6 @@ fn restart_cleans_superseded_running_review_once() -> Result<()> {
         repo,
         owner(),
         runner::PriorSeal::default(),
-        None,
     )?;
     vcs::git(&f.source, &["update-ref", "refs/heads/topic", MAIN])?;
     let next = f.client.submit(f.query("topic")?, false)?;
@@ -1726,7 +1739,6 @@ fn review_job_omits_full_gate_env() -> Result<()> {
         repo,
         owner(),
         runner::PriorSeal::default(),
-        None,
     )?;
     let mut request: runner::Request = read_json(&dir.join("request.json"))?;
     request.steps = vec![vec![
@@ -1780,7 +1792,6 @@ fn isolated_worker_copies_offline_sources_without_shared_writes() -> Result<()> 
         repo,
         owner(),
         runner::PriorSeal::default(),
-        None,
     )?;
     let mut request: runner::Request = read_json(&dir.join("request.json"))?;
     request.steps = vec![vec![
@@ -2726,8 +2737,8 @@ fn property_sandbox_and_env_are_invariant_across_jobs_and_host_paths() -> Result
         fs::create_dir_all(&target_a)?;
         fs::create_dir_all(&target_b)?;
 
-        let cmd_a = runner::sandbox(&data, &job_a_dir, &target_a, pnpm, None)?;
-        let cmd_b = runner::sandbox(&data, &job_b_dir, &target_b, pnpm, None)?;
+        let cmd_a = runner::sandbox(&data, &job_a_dir, &target_a, pnpm)?;
+        let cmd_b = runner::sandbox(&data, &job_b_dir, &target_b, pnpm)?;
         let mounts_a = extract_bwrap_mounts(&cmd_a);
         let mounts_b = extract_bwrap_mounts(&cmd_b);
 
@@ -2851,7 +2862,7 @@ fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> 
             format!("/tmp/local-ci-{job_id}-sccache.sock").into(),
         );
         let env = runner::step_env(&canonical, &rev, 2, &inherited, false, true, &extra);
-        let mut cmd = runner::sandbox(&data, &job_dir, &target, true, None)?;
+        let mut cmd = runner::sandbox(&data, &job_dir, &target, true)?;
         cmd.env_clear().envs(&env).args([
             "/usr/bin/bash",
             "-ec",
@@ -2961,7 +2972,6 @@ fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> 
                 &job_dir,
                 &cargo_target,
                 false,
-                None,
             )?;
             cmd.env_clear().envs(&env).args([
                 "/usr/bin/bash",
@@ -3116,7 +3126,6 @@ fn contiguous_prior_pass_enables_smart_gate_and_sealed_artifact_carry_forward() 
         repo,
         owner(),
         p2.clone(),
-        None,
     )?;
     assert_eq!(
         fs::read(third_dir.join("out/.prior-app"))?,

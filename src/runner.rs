@@ -666,9 +666,7 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
             report.validate(req.job_id, &req.identity, plan)?;
             report.reconcile(status.code())?;
             verdict::check_binary(src, &report, plan, rustix::process::geteuid().as_raw())?;
-            if report.verdict != verdict::Outcome::Passed {
-                return Err(report.verdict.into());
-            }
+            report.verdict.into_result()?;
         } else {
             success(&mut cmd)?;
         }

@@ -1116,9 +1116,7 @@ impl Engine {
                     "worker and verdict disagree"
                 );
                 report = Some(gate);
-                if outcome != verdict::Outcome::Passed {
-                    return Err(outcome.into());
-                }
+                outcome.into_result()?;
             }
             status
         });

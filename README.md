@@ -130,7 +130,7 @@ The final check must atomically rename its completed JSON document to `LOCAL_CI_
 
 All keys are required. Times and counters are unsigned integers. Use null for unavailable CPU, memory, cache and work-unit counters. Counters are informational. The worker checks the terminal outcome against the final step's exit code. The accepted pairs are `passed` with 0, `rejected` with 1, `stalled` with 66 and `infra_error` with 2. A pass requires every configured stage to pass, an empty cleanup list and the exact binary digest. Unknown fields, missing files, symlinks, duplicate output, inconsistent identities and mismatched exits fail the check. The document can occupy up to half of the 1 MiB IPC frame, leaving room for the enclosing proof.
 
-After the isolated process exits, the outer worker publishes a private validated copy. The coordinator independently checks the job, attempt, selected command plan, stage sequence and binary bytes, then removes scratch before signing. A version 2 receipt includes the job ID, runner and policy digests, and the validated gate document when available. A failed run can carry diagnostic evidence. Only a signed passing receipt can authorize reuse. `local-ci status` reports the signed gate outcome and both digests.
+After the isolated process exits, the outer worker publishes a private validated copy and returns the matching exit code. It returns 2 if validation or publication fails. The coordinator independently checks the job, attempt, selected command plan, stage sequence and binary bytes, then removes scratch before signing. A version 2 receipt includes the job ID, runner and policy digests, and the validated gate document when available. A failed run can carry diagnostic evidence. Only a signed passing receipt can authorize reuse. `local-ci status` reports the signed gate outcome and both digests.
 
 ### Policy changes and upgrades
 
@@ -179,7 +179,7 @@ The following environment variables configure paths and hooks.
 
 ## Formal verification
 
-`verification/local-ci/LocalCi.tla` models coordinator lifecycle, sandbox cache isolation and verification evidence. With deadlock checking enabled, `everystate` 0.4.1 checks all 12 invariants over 6,654 generated states and 2,492 distinct states. Each of 26 mutations must fail on its designated invariant.
+`verification/local-ci/LocalCi.tla` models coordinator lifecycle, sandbox cache isolation and verification evidence. With deadlock checking enabled, `everystate` 0.4.1 checks all 12 invariants over 6,654 generated states and 2,492 distinct states. Each of 29 mutations must fail on its designated invariant.
 
 | Property | Invariant enforced | Broken variants caught |
 |---|---|---|
@@ -192,7 +192,7 @@ The following environment variables configure paths and hooks.
 | `V-07` | Immutable dependency stores reject symlinks and credentials, mount `--ro-bind` with zero bulk copy, and stay untouched. | `V-07a`, `V-07b`, `V-07c` |
 | `V-08` | Unpacked `cargo/registry/src` persists in the leased target while `--tmpfs` hides peer repository targets. | `V-08a`, `V-08b` |
 | `V-09` | Target directory keys depend only on `(scope, Cargo.lock)`, never on `policy_sha256` or commit SHA. | `V-09a` |
-| `V-10` | Smart diff-routed landed checks run only when `prior_sha` holds a same-policy root-signed sealed `passed` receipt. | `V-10a` through `V-10e` |
+| `V-10` | Workers preserve validated outcomes. Smart diff-routed landed checks require a same-policy root-signed sealed pass for `prior_sha`. | `V-10a` through `V-10h` |
 | `V-11` | Carrying forward sealed deploy artifacts requires a valid prior same-policy sealed pass and monotonic deploy classification. | `V-11a` |
 | `V-12` | Only a current tip can rotate to a new policy, with one new attempt and no duplicate landing or reuse of stale evidence. | `V-12a` through `V-12e` |
 
@@ -205,7 +205,7 @@ cargo fmt --check
 cargo test --locked
 ```
 
-Run the model checker and all 26 mutations with `everystate` 0.4.1 and `jq`.
+Run the model checker and all 29 mutations with `everystate` 0.4.1 and `jq`.
 
 ```sh
 verification/local-ci/verify.sh --check-broken

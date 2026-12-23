@@ -109,6 +109,13 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    pub fn into_result(self) -> Result<()> {
+        match self {
+            Self::Passed => Ok(()),
+            failure => Err(failure.into()),
+        }
+    }
+
     pub fn exit(self) -> u8 {
         match self {
             Self::Passed => 0,
@@ -314,6 +321,7 @@ pub fn record_exit(dir: &Path, req: &Request, exit: Option<i32>) -> Result<()> {
         report.validate(req.job_id, &req.identity, plan)?;
         report.reconcile(exit)?;
         publish_evidence(&dir.join(VERIFIED), &serde_json::to_vec(&report)?)?;
+        report.verdict.into_result()?;
     }
     Ok(())
 }

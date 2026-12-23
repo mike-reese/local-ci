@@ -37,7 +37,7 @@ DeployRank(k) ==
 (* Neutral zero values for the inactive mode keep state space compact. *)
 EmptyLifecycle ==
     [contract |-> [phase |-> 0, terminal |-> "none", change |-> "none",
-                   current |-> FALSE, signedPass |-> FALSE, reused |-> FALSE,
+                   current |-> FALSE, workerExit |-> 2, signedPass |-> FALSE, reused |-> FALSE,
                    queued |-> FALSE, attempt |-> 1, landings |-> 1],
      mainTip |-> [r \in Repos |-> 0],
      landed |-> [r \in Repos |-> [k \in LandedRevs |-> FALSE]],
@@ -366,7 +366,14 @@ SignTerminal ==
                     \/ (Broken = "V-10b" /\ Evidence.terminal = "exit_conflict")
                     \/ (Broken = "V-10c" /\ Evidence.terminal = "dirty")
                     \/ (Broken = "V-10d" /\ Evidence.terminal = "wrong_attempt")
-       IN lc' = [lc EXCEPT !.contract.phase = 2, !.contract.signedPass = valid]
+           workerExit == CASE valid -> 0
+                        [] Evidence.terminal = "rejected" /\ Broken # "V-10f" -> 1
+                        [] Evidence.terminal = "stalled" /\ Broken # "V-10g" -> 66
+                        [] Evidence.terminal = "exit_conflict" /\ Broken = "V-10h" -> 1
+                        [] OTHER -> 2
+       IN lc' = [lc EXCEPT !.contract.phase = 2,
+                          !.contract.workerExit = workerExit,
+                          !.contract.signedPass = valid]
     /\ UNCHANGED <<mode, sb>>
 
 AdmitTip ==
@@ -500,14 +507,20 @@ V09_TargetKeyInvariantAcrossPolicyUpdates ==
 
 (* V-10: Smart diff-routed landed gate (omitting LOCAL_CI_FULL_GATE=1) is only permitted when
    prior_sha already has a root-signed exact sealed Pass under the exact same policy
-   (engine.rs::prior_seal, runner.rs::step_env). *)
+   (engine.rs::prior_seal, runner.rs::step_env). The outer worker preserves
+   validated rejection and stall codes. Invalid evidence is an infrastructure
+   error (verdict.rs::record_exit, signed_verdict_reconciles_terminal_process_identity_and_cleanup). *)
 V10_SmartGateRequiresPriorSamePolicyPass ==
     /\ (mode = "lifecycle" =>
         \A r \in Repos, k \in LandedRevs :
             lc.gateMode[r][k] = "smart" =>
                 LcPriorSealValid(lc, r, k, lc.gatePolicyMatched[r][k]))
     /\ (mode = "verification" /\ Evidence.phase >= 2 =>
-        Evidence.signedPass = (Evidence.terminal = "pass"))
+        /\ Evidence.signedPass = (Evidence.terminal = "pass")
+        /\ Evidence.workerExit \in {0, 1, 2, 66}
+        /\ (Evidence.workerExit = 0) = Evidence.signedPass
+        /\ (Evidence.workerExit = 1) = (Evidence.terminal = "rejected")
+        /\ (Evidence.workerExit = 66) = (Evidence.terminal = "stalled"))
     /\ (mode = "verification" /\ Evidence.phase >= 3 /\ ~PolicyChanged =>
         Evidence.reused = Evidence.signedPass)
 

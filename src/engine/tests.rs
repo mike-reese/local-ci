@@ -3671,17 +3671,21 @@ JSON
     Ok((engine, job))
 }
 
-fn run_gate(dir: &Path) -> Result<()> {
-    let req = read_json(&dir.join("request.json"))?;
-    let result = runner::execute(dir, &req, 1);
-    let exit = match &result {
+fn gate_exit(result: &Result<()>) -> u8 {
+    match result {
         Ok(()) => 0,
         Err(error) => error
             .downcast_ref::<verdict::Outcome>()
             .map_or(2, |v| v.exit()),
-    };
+    }
+}
+
+fn run_gate(dir: &Path) -> Result<()> {
+    let req = read_json(&dir.join("request.json"))?;
+    let exit = gate_exit(&runner::execute(dir, &req, 1));
     verdict::record_exit(dir, &req, Some(i32::from(exit)))?;
-    result
+    ensure!(exit == 0, "isolated worker exited with status {exit}");
+    Ok(())
 }
 
 #[test]
@@ -3695,7 +3699,11 @@ fn signed_verdict_reconciles_terminal_process_identity_and_cleanup() -> Result<(
         let f = Fixture::new("example")?;
         let (engine, job) = gate_fixture(&f, outcome, code)?;
         let dir = f.data.join("jobs").join(job.job_id.to_string());
-        engine.run_job(&job, |_| run_gate(&dir))?;
+        engine.run_job(&job, |_| {
+            let result = run_gate(&dir);
+            assert_eq!(gate_exit(&result), code, "outer worker lost {outcome}");
+            result
+        })?;
         assert!(!runner::has_scratch(&f.data, job.job_id)?);
         let proof = engine.lookup(&f.query("main")?)?.unwrap();
         assert_eq!(
@@ -3783,7 +3791,9 @@ fn zero_exit_without_exact_success_and_missing_verdict_both_fail() -> Result<()>
             if outcome == "missing" {
                 Ok(())
             } else {
-                run_gate(&dir)
+                let result = run_gate(&dir);
+                assert_eq!(gate_exit(&result), 2);
+                result
             }
         })?;
         let proof = engine.lookup(&f.query("main")?)?.unwrap();

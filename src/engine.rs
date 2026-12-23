@@ -3,7 +3,7 @@ use crate::config::{
     DATA, ETC, MAIN,
 };
 use crate::receipt::{load_key, lower_hex, Identity, Receipt, Revision, Scope, Verdict};
-use crate::{gc, runner, vcs};
+use crate::{gc, runner, vcs, verdict};
 use anyhow::{ensure, Context, Result};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -71,10 +71,21 @@ struct Ledger {
     jobs: Vec<Job>,
 }
 
+fn same_landing(a: &Revision, b: &Revision) -> bool {
+    a.scope == Scope::Landed
+        && b.scope == Scope::Landed
+        && a.repo == b.repo
+        && a.git_ref == b.git_ref
+        && a.sha == b.sha
+        && a.prior_sha == b.prior_sha
+        && a.tree == b.tree
+}
+
 impl Ledger {
     fn check_history(&self) -> Result<()> {
         let mut landings = self.landings.iter();
         let mut tips = std::collections::BTreeMap::new();
+        let mut attempts = std::collections::BTreeMap::new();
         for (index, job) in self.jobs.iter().enumerate() {
             ensure!(job.job_id == index as u64 + 1, "missing job in ledger");
             let id = &job.identity;
@@ -82,6 +93,7 @@ impl Ledger {
             if revision.scope != Scope::Landed {
                 continue;
             }
+            let previous = attempts.insert(id.run_id, id.attempt);
             if id.attempt > 1 {
                 let original = id
                     .run_id
@@ -90,7 +102,8 @@ impl Ledger {
                 ensure!(
                     original.is_some_and(|first| first.identity.attempt == 1
                         && first.job_id < job.job_id
-                        && first.identity.revision == *revision),
+                        && same_landing(&first.identity.revision, revision))
+                        && previous == Some(id.attempt - 1),
                     "retry has no matching landing"
                 );
                 continue;
@@ -153,6 +166,13 @@ impl Ledger {
                         .context("attempt overflow")?,
                 )
             }
+            Some(prev) if same_landing(&prev.identity.revision, &revision) => (
+                prev.identity.run_id,
+                prev.identity
+                    .attempt
+                    .checked_add(1)
+                    .context("attempt overflow")?,
+            ),
             _ => {
                 ensure!(!retry, "retry requires the same current run");
                 (next_id, 1)
@@ -278,11 +298,64 @@ impl Engine {
                 gc::recover(&gc::root(&engine.data, repo))?;
             }
         }
+        engine.refresh_policies()?;
         Ok(engine)
     }
 
     fn policy(&self, repo: &Repo) -> Result<String> {
-        Ok(digest(&serde_json::to_vec(&(&self.binary, repo))?))
+        let compiler = repo
+            .verification
+            .as_ref()
+            .map(|v| v.compiler_hash(self.owner.is_some()))
+            .transpose()?;
+        Ok(digest(&serde_json::to_vec(&(
+            verdict::ABI,
+            repo,
+            compiler,
+        ))?))
+    }
+
+    fn policy_at(&self, name: &str, sha: &str) -> Result<String> {
+        let repo = self.registry.repo(name)?;
+        let mirror = vcs::mirror_path(&self.data, name);
+        let files = vcs::verification_files(&mirror, sha, None)?;
+        Ok(digest(&serde_json::to_vec(&(self.policy(repo)?, files))?))
+    }
+
+    fn refresh_policies(&self) -> Result<()> {
+        for (name, repo) in &self.registry.repos {
+            let tip = self
+                .ledger
+                .lock()
+                .unwrap()
+                .landings
+                .iter()
+                .rev()
+                .find(|l| &l.repo == name)
+                .cloned();
+            let Some(tip) = tip else { continue };
+            if vcs::source_tip(repo, MAIN, self.owner)? != tip.after {
+                continue;
+            }
+            let policy = self.policy_at(name, &tip.after)?;
+            let query = Selector {
+                repo: name.clone(),
+                scope: Scope::Landed,
+                git_ref: MAIN.into(),
+                sha: Some(tip.after),
+                prior_sha: Some(tip.before),
+            };
+            let changed = self
+                .ledger
+                .lock()
+                .unwrap()
+                .find(&query)
+                .is_some_and(|job| job.identity.revision.policy_sha256 != policy);
+            if changed {
+                self.submit(query, false)?;
+            }
+        }
+        Ok(())
     }
 
     fn mutate<T>(&self, change: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
@@ -373,6 +446,20 @@ impl Engine {
             &job.identity,
             require_artifacts,
         )?;
+        ensure!(
+            signed.payload.job_id.is_none_or(|id| id == job.job_id),
+            "receipt job mismatch"
+        );
+        if signed.payload.verdict == Verdict::Passed {
+            if let Some(plan) = verdict::Plan::for_job(repo, &job.identity)? {
+                signed
+                    .payload
+                    .gate
+                    .as_ref()
+                    .context("missing signed verdict")?
+                    .validate(job.job_id, &job.identity, &plan)?;
+            }
+        }
         if signed.payload.verdict == Verdict::Passed && require_artifacts {
             let artifacts = repo.artifacts.as_ref().unwrap();
             let dir = self
@@ -440,7 +527,7 @@ impl Engine {
             root_owned(&path, false)?;
             let current = Registry::read(&path)?;
             ensure!(
-                self.policy(current.repo(&r.repo)?)? == self.policy(repo)?,
+                serde_json::to_vec(current.repo(&r.repo)?)? == serde_json::to_vec(repo)?,
                 "installed policy changed, restart coordinator"
             );
             let binary = fs::metadata(BIN)?;
@@ -450,7 +537,7 @@ impl Engine {
                 "installed worker changed, restart coordinator"
             );
         }
-        Ok(self.policy(repo)? == r.policy_sha256
+        Ok(self.policy_at(&r.repo, &r.sha)? == r.policy_sha256
             && ((!require_tip && r.scope == Scope::Landed)
                 || vcs::source_tip(repo, &r.git_ref, self.owner)? == r.sha))
     }
@@ -551,7 +638,7 @@ impl Engine {
             tree: vcs::git(&mirror, &["rev-parse", &format!("{after}^{{tree}}")])?,
             sha: after.clone(),
             prior_sha: before.clone(),
-            policy_sha256: self.policy(source)?,
+            policy_sha256: self.policy_at(&repo, &after)?,
         };
         ensure!(
             vcs::source_tip(source, MAIN, self.owner)? == main,
@@ -580,7 +667,7 @@ impl Engine {
             Scope::Landed => {
                 ensure!(query.git_ref == MAIN, "only main can land");
                 let sha = query.sha.as_ref().context("missing landed SHA")?;
-                let revision = {
+                let mut revision = {
                     let ledger = self.ledger.lock().unwrap();
                     let landing = ledger
                         .landings
@@ -601,8 +688,11 @@ impl Engine {
                         .revision
                         .clone()
                 };
+                let policy = self.policy_at(&revision.repo, &revision.sha)?;
+                let rotating = policy != revision.policy_sha256;
+                revision.policy_sha256 = policy;
                 ensure!(
-                    self.valid(&revision, retry || query.prior_sha.is_none())?,
+                    self.valid(&revision, rotating || retry || query.prior_sha.is_none())?,
                     "stale landed request"
                 );
                 revision
@@ -629,6 +719,7 @@ impl Engine {
                         .is_none_or(|prior| prior == &prior_sha),
                     "wrong prior SHA, expected {prior_sha}"
                 );
+                let policy_sha256 = self.policy_at(&query.repo, &sha)?;
                 Revision {
                     repo: query.repo,
                     scope: Scope::Review,
@@ -636,7 +727,7 @@ impl Engine {
                     tree: vcs::git(&mirror, &["rev-parse", &format!("{sha}^{{tree}}")])?,
                     sha,
                     prior_sha,
-                    policy_sha256: self.policy(repo)?,
+                    policy_sha256,
                 }
             }
         };
@@ -788,12 +879,14 @@ impl Engine {
                 .rev()
                 .find(|job| {
                     let prev = &job.identity.revision;
-                    job.state == State::Passed
-                        && prev.repo == r.repo
+                    prev.repo == r.repo
                         && prev.scope == Scope::Landed
                         && prev.git_ref == MAIN
                         && prev.sha == r.prior_sha
-                        && prev.policy_sha256 == r.policy_sha256
+                })
+                .filter(|job| {
+                    job.state == State::Passed
+                        && job.identity.revision.policy_sha256 == r.policy_sha256
                 })
                 .cloned()
         };
@@ -881,7 +974,17 @@ impl Engine {
         output
     }
 
+    #[cfg(test)]
     fn finish(&self, job: &Job, result: Result<Option<(String, String)>>) -> Result<()> {
+        self.finish_verified(job, result, None)
+    }
+
+    fn finish_verified(
+        &self,
+        job: &Job,
+        result: Result<Option<(String, String)>>,
+        report: Option<verdict::Envelope>,
+    ) -> Result<()> {
         let r = &job.identity.revision;
         let current = self.valid(r, false);
         let require_artifacts = self
@@ -909,12 +1012,25 @@ impl Engine {
                     (Verdict::Failed, None)
                 }
             };
+            if verdict == Verdict::Passed && self.registry.repo(&r.repo)?.verification.is_some() {
+                ensure!(
+                    report
+                        .as_ref()
+                        .is_some_and(|r| r.verdict == verdict::Outcome::Passed),
+                    "missing verified verdict"
+                );
+            }
             let proof = Receipt::issue(
                 &self.key,
                 &job.identity,
                 verdict,
                 artifacts,
                 require_artifacts,
+                crate::receipt::Evidence {
+                    job_id: job.job_id,
+                    runner_binary_sha256: self.binary.clone(),
+                    gate: report,
+                },
             )?;
             let path = self.path(job);
             if verdict == Verdict::Failed {
@@ -931,9 +1047,27 @@ impl Engine {
     }
 
     fn run_job(&self, job: &Job, launch: impl FnOnce(u64) -> Result<()>) -> Result<()> {
-        let result = self.build(job, launch);
+        let mut report = None;
+        let result = self.build(job, |id| {
+            let status = launch(id);
+            let repo = self.registry.repo(&job.identity.revision.repo)?;
+            if let Some(plan) = verdict::Plan::for_job(repo, &job.identity)? {
+                let dir = self.data.join("jobs").join(id.to_string());
+                let gate = verdict::verified(&dir, id, &job.identity, &plan, self.builder)?;
+                let outcome = gate.verdict;
+                ensure!(
+                    status.is_ok() == (outcome == verdict::Outcome::Passed),
+                    "worker and verdict disagree"
+                );
+                report = Some(gate);
+                if outcome != verdict::Outcome::Passed {
+                    return Err(outcome.into());
+                }
+            }
+            status
+        });
         runner::cleanup(&self.data, job.job_id)?;
-        self.finish(job, result)
+        self.finish_verified(job, result, report)
     }
 
     pub fn schedule(self: Arc<Self>, repo: &str) -> Result<()> {
@@ -954,15 +1088,27 @@ impl Engine {
         }
     }
 
-    pub fn doctor(&self, repo: &str) -> Result<Value> {
+    pub fn doctor_at(&self, repo: &str, sha: Option<&str>) -> Result<Value> {
         let cfg = self.registry.repo(repo)?;
-        let tip = vcs::source_tip(cfg, MAIN, self.owner)?;
-        ensure!(lower_hex(&tip, 40), "invalid head");
+        let (tip, policy) = if let Some(sha) = sha {
+            (sha.to_owned(), self.policy_at(repo, sha)?)
+        } else {
+            let tip = vcs::source_tip(cfg, MAIN, self.owner)?;
+            let files = vcs::verification_files(&cfg.path, &tip, self.owner)?;
+            (
+                tip,
+                digest(&serde_json::to_vec(&(self.policy(cfg)?, files))?),
+            )
+        };
         Ok(json!({
             "ok": true,
             "repo": repo,
             "sha": tip,
-            "policy_sha256": self.policy(cfg)?,
+            "policy_sha256": policy,
+            "verification_policy_sha256": policy,
+            "runner_binary_sha256": self.binary,
+            "sandbox_abi_version": verdict::ABI,
+            "structured_verdict": cfg.verification.is_some(),
             "network_fetch": cfg.network_fetch.is_some(),
             "workflow": cfg.workflow
         }))

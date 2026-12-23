@@ -1,6 +1,6 @@
 ---------------------------- MODULE LocalCi ----------------------------
-(* Formal state machine of local-ci (V-01..V-11).
-   Tagged-sum mode splits two orthogonal planes without Cartesian blowup:
+(* Formal state machine of local-ci (V-01..V-12).
+   Tagged-sum mode splits three orthogonal planes without Cartesian blowup:
      1. mode = "lifecycle": coordinator ledger, continuous landing journal,
         per-repo single-runner claim, restart reconciliation, immutable
         root-signed receipts, sealed artifacts, contiguous-chain smart gate,
@@ -12,7 +12,9 @@
         src/out/target mounts, canonicalized SCCACHE_SERVER_UDS, read-only
         immutable dependency binds without bulk copy, writable per-job pnpm
         index.db isolation, persistent target cargo-registry-src, and peer
-        target hiding (runner.rs). Bound: 2 sequential jobs, 2 target keys. *)
+        target hiding (runner.rs). Bound: 2 sequential jobs, 2 target keys.
+     3. mode = "verification": a terminal result, signed evidence, a runner
+        or policy update, then two admissions against one journal entry. *)
 EXTENDS Naturals
 
 CONSTANT Broken
@@ -34,7 +36,10 @@ DeployRank(k) ==
 
 (* Neutral zero values for the inactive mode keep state space compact. *)
 EmptyLifecycle ==
-    [mainTip |-> [r \in Repos |-> 0],
+    [contract |-> [phase |-> 0, terminal |-> "none", change |-> "none",
+                   current |-> FALSE, signedPass |-> FALSE, reused |-> FALSE,
+                   queued |-> FALSE, attempt |-> 1, landings |-> 1],
+     mainTip |-> [r \in Repos |-> 0],
      landed |-> [r \in Repos |-> [k \in LandedRevs |-> FALSE]],
      landedPrior |-> [r \in Repos |-> [k \in LandedRevs |-> 0]],
      jobState |-> [r \in Repos |-> [k \in LandedRevs |-> "none"]],
@@ -337,12 +342,56 @@ SbDone ==
     /\ (sb.nextJob > 2 \/ sb.depHasSymlink)
     /\ UNCHANGED vars
 
+(* Structured verdict, independent runner provenance and tip policy rotation.
+   One fault at a time suffices to witness each failed prerequisite. *)
+Terminals == {"pass", "missing", "wrong_attempt", "exit_conflict", "dirty",
+              "partial", "binary_mismatch", "rejected", "stalled", "infra_error"}
+Changes == {"none", "runner", "config", "graph", "abi", "compiler"}
+Evidence == lc.contract
+PolicyChanged == Evidence.change \in {"config", "graph", "abi", "compiler"}
+
+ObserveTerminal(terminal, change, current) ==
+    /\ mode = "verification"
+    /\ Evidence.phase = 0
+    /\ lc' = [lc EXCEPT !.contract.phase = 1,
+                         !.contract.terminal = terminal,
+                         !.contract.change = change,
+                         !.contract.current = current]
+    /\ UNCHANGED <<mode, sb>>
+
+SignTerminal ==
+    /\ mode = "verification"
+    /\ Evidence.phase = 1
+    /\ LET valid == Evidence.terminal = "pass"
+                    \/ (Broken = "V-10b" /\ Evidence.terminal = "exit_conflict")
+                    \/ (Broken = "V-10c" /\ Evidence.terminal = "dirty")
+                    \/ (Broken = "V-10d" /\ Evidence.terminal = "wrong_attempt")
+       IN lc' = [lc EXCEPT !.contract.phase = 2, !.contract.signedPass = valid]
+    /\ UNCHANGED <<mode, sb>>
+
+AdmitTip ==
+    /\ mode = "verification"
+    /\ Evidence.phase \in 2..3
+    /\ LET eligible == Evidence.signedPass /\ (~PolicyChanged \/ Broken = "V-12a")
+                       /\ ~(Broken = "V-10e" /\ Evidence.change = "runner")
+           rotate == PolicyChanged /\ (Evidence.current \/ Broken = "V-12b")
+                     /\ (~Evidence.queued \/ Broken = "V-12c")
+                     /\ Broken # "V-12d"
+       IN lc' = [lc EXCEPT !.contract.phase = Evidence.phase + 1,
+                          !.contract.reused = eligible,
+                          !.contract.queued = Evidence.queued \/ rotate,
+                          !.contract.attempt = IF rotate THEN Evidence.attempt + 1 ELSE Evidence.attempt,
+                          !.contract.landings = IF rotate /\ Broken = "V-12e" THEN 2 ELSE 1]
+    /\ UNCHANGED <<mode, sb>>
+
+VerificationDone == mode = "verification" /\ Evidence.phase = 4 /\ UNCHANGED vars
+
 (* =====================================================================
    INIT & NEXT
    ===================================================================== *)
 
 Init ==
-    /\ mode \in {"lifecycle", "sandbox"}
+    /\ mode \in {"lifecycle", "sandbox", "verification"}
     /\ lc = EmptyLifecycle
     /\ sb = EmptySandbox
 
@@ -363,11 +412,16 @@ Next ==
     \/ \E tk \in TargetKeys : SbMountAndStart(tk)
     \/ SbExecuteAndExit
     \/ SbDone
+    \/ \E terminal \in Terminals, change \in Changes, current \in BOOLEAN :
+         ObserveTerminal(terminal, change, current)
+    \/ SignTerminal
+    \/ AdmitTip
+    \/ VerificationDone
 
 Spec == Init /\ [][Next]_vars
 
 (* =====================================================================
-   SAFETY INVARIANTS (V-01..V-11)
+   SAFETY INVARIANTS (V-01..V-12)
    ===================================================================== *)
 
 (* V-01: At most one Running job per repository (engine.rs::claim). *)
@@ -448,10 +502,14 @@ V09_TargetKeyInvariantAcrossPolicyUpdates ==
    prior_sha already has a root-signed exact sealed Pass under the exact same policy
    (engine.rs::prior_seal, runner.rs::step_env). *)
 V10_SmartGateRequiresPriorSamePolicyPass ==
-    mode = "lifecycle" =>
+    /\ (mode = "lifecycle" =>
         \A r \in Repos, k \in LandedRevs :
             lc.gateMode[r][k] = "smart" =>
-                LcPriorSealValid(lc, r, k, lc.gatePolicyMatched[r][k])
+                LcPriorSealValid(lc, r, k, lc.gatePolicyMatched[r][k]))
+    /\ (mode = "verification" /\ Evidence.phase >= 2 =>
+        Evidence.signedPass = (Evidence.terminal = "pass"))
+    /\ (mode = "verification" /\ Evidence.phase >= 3 /\ ~PolicyChanged =>
+        Evidence.reused = Evidence.signedPass)
 
 (* V-11: Carrying forward root-owned sealed deploy artifacts (nothing or web) requires a
    valid prior sealed pass under the same policy and a build kind at least as strict as
@@ -463,4 +521,13 @@ V11_CarryForwardRequiresValidPriorAndMonotonicDeployKind ==
             lc.builtKind[r][k] \in {"nothing", "web"} =>
                 /\ LcPriorSealValid(lc, r, k, lc.gatePolicyMatched[r][k])
                 /\ DeployRank(lc.builtKind[r][k]) >= DeployRank(lc.deployRequired[r][k])
+
+(* V-12: A semantic policy change invalidates evidence. Only a current
+   landing gets a new attempt, once, without another journal entry. *)
+V12_CurrentTipPolicyRotation ==
+    mode = "verification" /\ Evidence.phase >= 3 =>
+        /\ (PolicyChanged => ~Evidence.reused)
+        /\ Evidence.queued = (PolicyChanged /\ Evidence.current)
+        /\ Evidence.attempt = (IF PolicyChanged /\ Evidence.current THEN 2 ELSE 1)
+        /\ Evidence.landings = 1
 ========================================================================

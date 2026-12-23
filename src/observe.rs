@@ -184,6 +184,7 @@ fn check(
     let mut name = "local-ci";
     let policy = client.call(crate::ipc::Message::Doctor {
         repo: query.repo.clone(),
+        sha: Some(id.revision.sha.clone()),
     })?;
     ensure!(
         policy["policy_sha256"] == id.revision.policy_sha256,

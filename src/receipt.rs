@@ -63,6 +63,20 @@ pub struct Payload {
     pub rust_sha256: Option<String>,
     #[serde(deserialize_with = "nullable")]
     pub web_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_policy_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<crate::verdict::Envelope>,
+}
+
+pub struct Evidence {
+    pub job_id: u64,
+    pub runner_binary_sha256: String,
+    pub gate: Option<crate::verdict::Envelope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,11 +119,16 @@ impl Receipt {
         verdict: Verdict,
         artifacts: Option<(String, String)>,
         require_artifacts: bool,
+        evidence: Evidence,
     ) -> Result<Self> {
         let r = &id.revision;
         let (rust_sha256, web_sha256) = artifacts.unzip();
         let payload = Payload {
-            version: 1,
+            version: 2,
+            job_id: Some(evidence.job_id),
+            runner_binary_sha256: Some(evidence.runner_binary_sha256),
+            verification_policy_sha256: Some(r.policy_sha256.clone()),
+            gate: evidence.gate,
             repo: r.repo.clone(),
             scope: r.scope,
             git_ref: r.git_ref.clone(),
@@ -146,8 +165,29 @@ impl Receipt {
             .map_err(|_| anyhow::anyhow!("invalid signature"))?;
         let r = &expected.revision;
         slug(&p.repo)?;
+        let version_ok = match p.version {
+            1 => {
+                p.job_id.is_none()
+                    && p.runner_binary_sha256.is_none()
+                    && p.verification_policy_sha256.is_none()
+                    && p.gate.is_none()
+            }
+            2 => {
+                p.job_id.is_some_and(|job| job > 0)
+                    && p.runner_binary_sha256
+                        .as_ref()
+                        .is_some_and(|hash| lower_hex(hash, 64))
+                    && p.verification_policy_sha256.as_ref() == Some(&p.policy_sha256)
+                    && p.gate.as_ref().is_none_or(|gate| {
+                        Some(gate.job_id) == p.job_id
+                            && (p.verdict != Verdict::Passed
+                                || gate.verdict == crate::verdict::Outcome::Passed)
+                    })
+            }
+            _ => false,
+        };
         ensure!(
-            p.version == 1
+            version_ok
                 && p.run_id != 0
                 && p.attempt != 0
                 && p.issued_at != 0
@@ -183,6 +223,47 @@ impl Receipt {
                 "invalid artifact digest"
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prior_version_signatures_preserve_exact_payload_bytes() -> Result<()> {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
+        let sha = "a".repeat(40);
+        let tree = "b".repeat(40);
+        let prior = "c".repeat(40);
+        let policy = "d".repeat(64);
+        let raw = format!(
+            r#"{{"version":1,"repo":"example","scope":"landed","git_ref":"refs/heads/main","sha":"{sha}","tree":"{tree}","prior_sha":"{prior}","run_id":1,"attempt":1,"policy_sha256":"{policy}","issued_at":1,"verdict":"passed","rust_sha256":null,"web_sha256":null}}"#
+        );
+        let signature = hex::encode(key.sign(raw.as_bytes()).as_ref());
+        let receipt: Receipt =
+            serde_json::from_str(&format!(r#"{{"payload":{raw},"signature":"{signature}"}}"#))?;
+        assert_eq!(serde_json::to_string(&receipt.payload)?, raw);
+        let id = Identity {
+            run_id: 1,
+            attempt: 1,
+            revision: Revision {
+                repo: "example".into(),
+                scope: Scope::Landed,
+                git_ref: MAIN.into(),
+                sha,
+                tree,
+                prior_sha: prior,
+                policy_sha256: policy,
+            },
+        };
+        receipt.verify(key.public_key().as_ref(), &id, false)?;
+        let mut injected = receipt;
+        injected.payload.runner_binary_sha256 = Some("e".repeat(64));
+        assert!(injected
+            .verify(key.public_key().as_ref(), &id, false)
+            .is_err());
         Ok(())
     }
 }

@@ -11,6 +11,7 @@ mod push;
 mod receipt;
 mod runner;
 mod vcs;
+mod verdict;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -308,6 +309,7 @@ fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value>
         pnpm: false,
         incremental: false,
         network_fetch: None,
+        verification: None,
         env: BTreeMap::new(),
         artifacts: None,
         publish: None,
@@ -452,7 +454,10 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
         Action::Doctor(opts) | Action::EnsureRunner(opts) => {
             let mut out = serde_json::Map::new();
             for repo in names(&opts.repo, opts.all)? {
-                out.insert(repo.clone(), client.call(Message::Doctor { repo })?);
+                out.insert(
+                    repo.clone(),
+                    client.call(Message::Doctor { repo, sha: None })?,
+                );
             }
             Value::Object(out)
         }
@@ -487,7 +492,7 @@ pub fn main() -> ExitCode {
             } else {
                 eprintln!("local-ci: {e:#}");
             }
-            ExitCode::from(2)
+            ExitCode::from(e.downcast_ref::<verdict::Outcome>().map_or(2, |v| v.exit()))
         }
     }
 }

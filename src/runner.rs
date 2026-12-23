@@ -5,7 +5,7 @@ use crate::config::{
     NetworkFetch, Repo, BIN, DATA, ETC,
 };
 use crate::receipt::{Identity, Revision, Scope};
-use crate::{gc, vcs};
+use crate::{gc, vcs, verdict};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -52,6 +52,8 @@ pub struct Request {
     pub incremental: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_fetch: Option<NetworkFetch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<verdict::Plan>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,14 +142,16 @@ pub fn worker(job_id: u64) -> Result<()> {
     }
     let mut command = isolation::prepare(Path::new(DATA), &dir, &req)?;
     let jobs = affinity_jobs()?;
-    success(
-        command
-            .arg(BIN)
-            .arg("worker-steps")
-            .arg(job_id.to_string())
-            .arg(jobs.to_string())
-            .arg(digest(&bytes)),
-    )
+    let status = command
+        .arg(BIN)
+        .arg("worker-steps")
+        .arg(job_id.to_string())
+        .arg(jobs.to_string())
+        .arg(digest(&bytes))
+        .status()?;
+    verdict::record_exit(&dir, &req, status.code())?;
+    ensure!(status.success(), "isolated worker exited {status}");
+    Ok(())
 }
 
 pub(crate) const WORK_ROOT: &str = "/tmp/ci";
@@ -620,7 +624,7 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
             .envs(&base_env);
         cmd
     };
-    for step in &req.steps {
+    for (index, step) in req.steps.iter().enumerate() {
         let (program, args) = step.split_first().context("empty CI step")?;
         let mut cmd = build(program);
         cmd.args(args);
@@ -632,7 +636,35 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
         if program == "cargo" && args.iter().any(|arg| arg == "--release") {
             cmd.env("CARGO_INCREMENTAL", "0");
         }
-        success(&mut cmd)?;
+        if let Some(plan) = req
+            .verification
+            .as_ref()
+            .filter(|_| index + 1 == req.steps.len())
+        {
+            ensure!(
+                matches!(out.join(verdict::NAME).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                "verdict path already exists"
+            );
+            ensure!(
+                plan.verification.compiler_hash(false)? == plan.compiler_sha256,
+                "compiler changed before verification"
+            );
+            plan.environment(&mut cmd, req, out);
+            let status = cmd.status()?;
+            let report = verdict::read(
+                out,
+                Path::new(verdict::NAME),
+                rustix::process::geteuid().as_raw(),
+            )?;
+            report.validate(req.job_id, &req.identity, plan)?;
+            report.reconcile(status.code())?;
+            verdict::check_binary(src, &report, plan, rustix::process::geteuid().as_raw())?;
+            if report.verdict != verdict::Outcome::Passed {
+                return Err(report.verdict.into());
+            }
+        } else {
+            success(&mut cmd)?;
+        }
     }
     if r.scope == Scope::Landed {
         if let Some(artifacts) = &req.artifacts {
@@ -781,6 +813,7 @@ pub fn stage(
         pnpm: repo.pnpm,
         incremental: repo.incremental,
         network_fetch: repo.network_fetch.clone(),
+        verification: verdict::Plan::for_job(repo, id)?,
         env: repo.env.clone(),
         artifacts: repo.artifacts.clone(),
     };

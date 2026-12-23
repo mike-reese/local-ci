@@ -12,6 +12,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub(crate) const FRAME_BYTES: u64 = 1024 * 1024;
+
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Message {
@@ -53,6 +55,8 @@ pub enum Message {
     },
     Doctor {
         repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha: Option<String>,
     },
 }
 
@@ -64,7 +68,7 @@ fn authenticate(stream: &UnixStream, allowed: u32) -> Result<()> {
 
 fn line(input: impl BufRead) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    input.take(1024 * 1024).read_until(b'\n', &mut data)?;
+    input.take(FRAME_BYTES).read_until(b'\n', &mut data)?;
     ensure!(data.last() == Some(&b'\n'), "missing or oversized frame");
     Ok(data)
 }
@@ -110,7 +114,7 @@ pub(crate) fn dispatch(
             Value::Null
         }
         Message::Status { repo } => engine.status(&repo)?,
-        Message::Doctor { repo } => engine.doctor(&repo)?,
+        Message::Doctor { repo, sha } => engine.doctor_at(&repo, sha.as_deref())?,
         Message::Lookup { query } => serde_json::to_value(engine.lookup(&query)?)?,
         Message::Submit { query, retry } => serde_json::to_value(engine.submit(query, retry)?)?,
         Message::Mirror { repo } => json!({"sha":engine.sync(&repo)?}),

@@ -179,6 +179,8 @@ pub struct Repo {
     pub incremental: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_fetch: Option<NetworkFetch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification: Option<crate::verdict::Verification>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,7 +205,7 @@ pub fn slug(s: &str) -> Result<()> {
     Ok(())
 }
 
-fn safe_rel_path(raw: &str) -> Result<()> {
+pub(crate) fn safe_rel_path(raw: &str) -> Result<()> {
     let p = Path::new(raw);
     ensure!(
         !raw.is_empty()
@@ -328,6 +330,9 @@ impl Registry {
             }
             if let Some(fetch) = &repo.network_fetch {
                 fetch.argv()?;
+            }
+            if let Some(verification) = &repo.verification {
+                verification.validate()?;
             }
             let has_check = repo.check.first().is_some_and(|s| !s.is_empty());
             let has_steps = !repo.steps.is_empty()

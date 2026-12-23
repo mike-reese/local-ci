@@ -99,6 +99,45 @@ The coordinator permits one active job per repository. Independent repositories 
 
 Older registries may contain a top-level `broker_socket` or repository `threads` and `memory_mib` fields. The reader accepts valid legacy values and discards them. Rewriting a registry removes those keys. Remove the corresponding environment override from older service configurations as well.
 
+### Structured verification and signed evidence
+
+A repository can require its final check step to publish a `ci.verdict.v1` document. Add a verification table to its entry in the root registry after its gate supports the protocol. Existing repositories without this table continue to use step exit status.
+
+```toml
+[repos.app.verification]
+compiler = "/usr/local/libexec/compiler"
+binary = "out/app"
+stages = ["version", "check", "lint", "test", "build", "smoke"]
+```
+
+Use the canonical path of a root-owned executable under `/usr`. The coordinator hashes the compiler bytes. The binary path is relative to the checkout and must name a regular file produced by the gate. The ordered stage list applies to both review and landed checks.
+
+The final check must atomically rename its completed JSON document to `LOCAL_CI_VERDICT_PATH` after cleaning up. The worker supplies the following values.
+
+| Document field | Source |
+| --- | --- |
+| `schema` | Literal `ci.verdict.v1` |
+| `job_id`, `attempt` | Integer values of `LOCAL_CI_JOB_ID` and `LOCAL_CI_ATTEMPT` |
+| `sha`, `tree` | `LOCAL_CI_BUILD_SHA` and `LOCAL_CI_BUILD_TREE` |
+| `verification_policy_sha256`, `plan_sha256` | `LOCAL_CI_VERIFICATION_POLICY_SHA256` and `LOCAL_CI_PLAN_SHA256` |
+| `compiler_sha256` | `LOCAL_CI_COMPILER_SHA256` for the executable at `LOCAL_CI_COMPILER_PATH` |
+| `binary_sha256` | Digest of the produced binary, nullable on failure |
+| `verdict`, `duration_ms` | Terminal outcome and total elapsed milliseconds |
+| `stages` | Attempted stages in order, each with `name`, `verdict`, `duration_ms`, `cpu_ms`, `peak_rss_bytes` and `cache_hits` |
+| `work_units` | Object with `sql_queries`, `migration_steps`, `max_cone_depth`, `max_reachable_tests` and `test_only_count` |
+| `cli_replay_token`, `verify_replay_token` | Separate opaque strings or null. Use the field to choose the replay command. |
+| `cleanup` | Object with an array of strings in `dangling_paths` |
+
+All keys are required. Times and counters are unsigned integers. Use null for unavailable CPU, memory, cache and work-unit counters. Counters are informational. The worker checks the terminal outcome against the final step's exit code. The accepted pairs are `passed` with 0, `rejected` with 1, `stalled` with 66 and `infra_error` with 2. A pass requires every configured stage to pass, an empty cleanup list and the exact binary digest. Unknown fields, missing files, symlinks, duplicate output, inconsistent identities and mismatched exits fail the check. The document can occupy up to half of the 1 MiB IPC frame, leaving room for the enclosing proof.
+
+After the isolated process exits, the outer worker publishes a private validated copy. The coordinator independently checks the job, attempt, selected command plan, stage sequence and binary bytes, then removes scratch before signing. A version 2 receipt includes the job ID, runner and policy digests, and the validated gate document when available. A failed run can carry diagnostic evidence. Only a signed passing receipt can authorize reuse. `local-ci status` reports the signed gate outcome and both digests.
+
+### Policy changes and upgrades
+
+The verification policy covers the repository's registry entry, the committed contents of `local-ci.toml` and `ci-graph.toml` when present, the sandbox ABI version, and the compiler digest when configured. The worker plan also binds the selected step arguments and stage order. `policy_sha256` remains a compatibility name for `verification_policy_sha256`. The coordinator records `runner_binary_sha256` separately for provenance. A runner-only upgrade preserves compatible evidence. Bump the sandbox ABI when changing verification semantics.
+
+Restarting with a changed verification policy queues one new attempt for the current main tip while preserving its original landing and run ID. Historical commits cannot be retried through policy rotation. Version 1 receipt signatures remain verifiable over their original bytes. The first transition to the new policy digest requires fresh evidence.
+
 ### Offline builds and dependency fetching
 
 Registered builds, tests and packaging run with `bwrap --unshare-net` and `CARGO_NET_OFFLINE=true`. Provision the read-only dependency stores before starting a worker. A missing store fails the job. Direct checks still use the caller's environment and network.
@@ -130,7 +169,7 @@ The following environment variables configure paths and hooks.
 
 ## Formal verification
 
-`verification/local-ci/LocalCi.tla` (466 lines) models the coordinator lifecycle and sandbox cache boundary using a tagged-sum state machine. `everystate` 0.4.1 exhaustively checks all 11 safety invariants with deadlock checking enabled (`6,053` generated states, `2,011` distinct states) and verifies that all 17 embedded `Broken = "V-NNx"` mutations fail on their exact target invariant.
+`verification/local-ci/LocalCi.tla` models coordinator lifecycle, sandbox cache isolation and verification evidence. With deadlock checking enabled, `everystate` 0.4.1 checks all 12 invariants over 6,654 generated states and 2,492 distinct states. Each of 26 mutations must fail on its designated invariant.
 
 | Property | Invariant enforced | Broken variants caught |
 |---|---|---|
@@ -143,8 +182,9 @@ The following environment variables configure paths and hooks.
 | `V-07` | Immutable dependency stores reject symlinks and credentials, mount `--ro-bind` with zero bulk copy, and stay untouched. | `V-07a`, `V-07b`, `V-07c` |
 | `V-08` | Unpacked `cargo/registry/src` persists in the leased target while `--tmpfs` hides peer repository targets. | `V-08a`, `V-08b` |
 | `V-09` | Target directory keys depend only on `(scope, Cargo.lock)`, never on `policy_sha256` or commit SHA. | `V-09a` |
-| `V-10` | Smart diff-routed landed checks run only when `prior_sha` holds a same-policy root-signed sealed `passed` receipt. | `V-10a` |
+| `V-10` | Smart diff-routed landed checks run only when `prior_sha` holds a same-policy root-signed sealed `passed` receipt. | `V-10a` through `V-10e` |
 | `V-11` | Carrying forward sealed deploy artifacts requires a valid prior same-policy sealed pass and monotonic deploy classification. | `V-11a` |
+| `V-12` | Only a current tip can rotate to a new policy, with one new attempt and no duplicate landing or reuse of stale evidence. | `V-12a` through `V-12e` |
 
 ## Quickstart
 
@@ -155,13 +195,13 @@ cargo fmt --check
 cargo test --locked
 ```
 
-Run the TLA+ model checker and all 17 broken-variant mutations (requires `everystate` 0.4.1 and `jq`):
+Run the model checker and all 26 mutations with `everystate` 0.4.1 and `jq`.
 
 ```sh
 verification/local-ci/verify.sh --check-broken
 ```
 
-Include the four bound Rust property and `bubblewrap` integration tests alongside the TLA+ check:
+Use the audit option to include the Rust tests for receipts, policy rotation, structured verification, and sandbox behavior.
 
 ```sh
 verification/local-ci/verify.sh --check-broken --audit-verifiers
@@ -180,6 +220,7 @@ cargo run -- --help
 - `src/runner.rs` plans dependencies and canonical environments, preserves source mtimes and seals artifacts.
 - `src/runner/isolation.rs` creates private scratch and constructs separate fetch and build sandboxes.
 - `src/receipt.rs` implements Ed25519 receipt signing and verification.
+- `src/verdict.rs` checks structured verification plans, outcomes and binary digests.
 - `src/gc.rs` implements `flock`-leased target caching and disk budget pruning.
 - `src/ipc.rs` implements the Unix socket protocol and `SO_PEERCRED` authentication.
 - `src/vcs.rs` implements sanitized offline bare mirrors, bundle export and restore, divergence checks, and fast-forward pushes.

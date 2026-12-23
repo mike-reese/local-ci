@@ -105,6 +105,7 @@ fn sample_repo(name: &str, repo_path: PathBuf) -> Repo {
         pnpm: false,
         incremental: false,
         network_fetch: None,
+        verification: None,
         env: BTreeMap::new(),
         artifacts: None,
         publish: None,
@@ -242,7 +243,7 @@ impl Fixture {
             key(),
             None,
             owner(),
-            "engine".into(),
+            digest(b"engine"),
         )?);
         let fd = File::open(root.path())?;
         let socket = PathBuf::from(format!("/proc/self/fd/{}/ci.sock", fd.as_raw_fd()));
@@ -353,7 +354,7 @@ impl Fixture {
             key(),
             None,
             owner(),
-            "engine".into(),
+            digest(b"engine"),
         )
     }
 }
@@ -1354,7 +1355,7 @@ fn disjoint_repositories_run_concurrently_with_private_targets() -> Result<()> {
     other.path = f.root.path().join("second");
     source(&other.path)?;
     cfg.repos.insert("second".into(), other);
-    let engine = Engine::open(&f.data, cfg, key(), None, owner(), "engine".into())?;
+    let engine = Engine::open(&f.data, cfg, key(), None, owner(), digest(b"engine"))?;
     let q = f.query("main")?;
     let another = Selector {
         repo: "second".into(),
@@ -1996,7 +1997,18 @@ fn journal_rejects_non_main_history_and_preserves_one_multi_commit_push() -> Res
 fn signed_evidence_files_cannot_be_replaced_even_with_stale_running_ledger() -> Result<()> {
     let f = Fixture::new("example")?;
     let job = f.claim("main")?;
-    let receipt = Receipt::issue(&key(), &job.identity, Verdict::Failed, None, false)?;
+    let receipt = Receipt::issue(
+        &key(),
+        &job.identity,
+        Verdict::Failed,
+        None,
+        false,
+        crate::receipt::Evidence {
+            job_id: job.job_id,
+            runner_binary_sha256: digest(b"engine"),
+            gate: None,
+        },
+    )?;
     let path = f.engine.path(&job);
     publish_evidence(&path.with_extension("reason"), b"original error")?;
     let bytes = serde_json::to_vec(&receipt)?;
@@ -2076,7 +2088,7 @@ fn missing_or_linked_sources_fail_before_worker_commands() -> Result<()> {
 }
 
 #[test]
-fn restored_policy_cannot_duplicate_a_landing_after_supersession() -> Result<()> {
+fn runner_upgrade_preserves_the_signed_policy_and_rotation_requeues_once() -> Result<()> {
     let f = Fixture::new("example")?;
     f.bootstrap()?;
     let changed = Engine::open(
@@ -2085,7 +2097,7 @@ fn restored_policy_cannot_duplicate_a_landing_after_supersession() -> Result<()>
         key(),
         None,
         owner(),
-        "changed".into(),
+        digest(b"changed"),
     )?;
     let job = changed.claim(&f.name)?.unwrap();
     changed.finish(&job, Ok(None))?;
@@ -2093,11 +2105,51 @@ fn restored_policy_cannot_duplicate_a_landing_after_supersession() -> Result<()>
     let query = f.query("main")?;
     let same = original.submit(query.clone(), false)?;
     assert_eq!(same.job_id, job.job_id);
-    assert_eq!(same.state, State::Superseded);
-    let retry = original.submit(query, true)?;
+    assert_eq!(same.state, State::Passed);
+    let receipt = original.read_receipt(&same)?;
+    assert_eq!(
+        receipt.payload.runner_binary_sha256,
+        Some(digest(b"changed"))
+    );
+    assert_eq!(
+        original.doctor_at(&f.name, None)?["runner_binary_sha256"],
+        digest(b"engine")
+    );
+    assert_eq!(
+        receipt.payload.verification_policy_sha256,
+        Some(same.identity.revision.policy_sha256.clone())
+    );
+    assert!(original.claim(&f.name)?.is_none());
+    let old_config = fs::read(&f.config)?;
+    let mut cfg = Registry::read(&f.config)?;
+    cfg.repos.get_mut(&f.name).unwrap().check = vec!["false".into()];
+    fs::write(&f.config, toml::to_string(&cfg)?)?;
+    let rotated = f.reopen()?;
+    let retry = rotated.submit(query.clone(), false)?;
     assert_eq!(retry.identity.run_id, job.identity.run_id);
     assert_eq!(retry.identity.attempt, 2);
-    assert_eq!(f.reopen()?.claim(&f.name)?.unwrap().job_id, retry.job_id);
+    assert_ne!(
+        retry.identity.revision.policy_sha256,
+        same.identity.revision.policy_sha256
+    );
+    assert_eq!(
+        f.reopen()?.submit(query.clone(), false)?.job_id,
+        retry.job_id
+    );
+    fs::write(&f.config, old_config)?;
+    let restored = f.reopen()?;
+    let current = restored.submit(query, false)?;
+    assert_eq!(current.identity.attempt, 3);
+    assert_eq!(current.state, State::Queued);
+    assert_eq!(
+        current.identity.revision.policy_sha256,
+        same.identity.revision.policy_sha256
+    );
+    let ledger = restored.ledger.lock().unwrap();
+    ledger.check_history()?;
+    assert_eq!(ledger.landings.len(), 1);
+    assert_eq!(ledger.jobs.len(), 3);
+    assert_eq!(ledger.jobs[1].state, State::Superseded);
     Ok(())
 }
 
@@ -3208,7 +3260,7 @@ fn network_fetch_is_explicit_and_only_changes_the_authorized_repository_policy()
     let mut other = cfg.repo("example")?.clone();
     other.path = f.root.path().join("second");
     cfg.repos.insert("second".into(), other);
-    assert_eq!(f.engine.doctor("example")?["network_fetch"], false);
+    assert_eq!(f.engine.doctor_at("example", None)?["network_fetch"], false);
     let old_policy = f.engine.policy(cfg.repo("example")?)?;
     let other_policy = f.engine.policy(cfg.repo("second")?)?;
     let original = toml::to_string(&cfg)?;
@@ -3255,14 +3307,14 @@ fn fetch_job(f: &Fixture, args: Vec<String>) -> Result<(Engine, Job)> {
     let mut cfg = f.engine.registry.clone();
     cfg.repos.get_mut(&f.name).unwrap().network_fetch = Some(serde_json::from_value(json!(args))?);
     cfg.validate()?;
-    let engine = Engine::open(&f.data, cfg, key(), None, owner(), "engine".into())?;
+    let engine = Engine::open(&f.data, cfg, key(), None, owner(), digest(b"engine"))?;
     let query = f.query("main")?;
     f.publish(&engine, &query, true)?;
     let job = engine.claim(&f.name)?.context("missing fetch job")?;
-    assert_eq!(engine.doctor(&f.name)?["network_fetch"], true);
+    assert_eq!(engine.doctor_at(&f.name, None)?["network_fetch"], true);
     assert_eq!(
         job.identity.revision.policy_sha256,
-        engine.policy(engine.registry.repo(&f.name)?)?
+        engine.policy_at(&f.name, &job.identity.revision.sha)?
     );
     Ok((engine, job))
 }
@@ -3478,5 +3530,273 @@ fn worker_refuses_memory_backed_job_scratch() -> Result<()> {
     let error = runner::sandbox(&f.data, dir.path(), &target, false).unwrap_err();
     assert!(error.to_string().contains("requires disk storage"));
     assert!(!dir.path().join("tmp/build").exists());
+    Ok(())
+}
+
+#[test]
+fn policy_hash_tracks_committed_graph_and_config_but_ignores_unrelated_source() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let commit = |name: &str| -> Result<String> {
+        vcs::git(&f.source, &["add", "--", name])?;
+        vcs::git(
+            &f.source,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=ci@example.invalid",
+                "commit",
+                "-m",
+                "input",
+            ],
+        )?;
+        f.engine.sync(&f.name)
+    };
+    let first = f.engine.sync(&f.name)?;
+    let mut old = f.engine.policy_at(&f.name, &first)?;
+    for name in ["ci-graph.toml", "local-ci.toml"] {
+        fs::write(f.source.join(name), "version = 1")?;
+        assert_eq!(
+            f.engine.doctor_at(&f.name, None)?["verification_policy_sha256"],
+            old
+        );
+        let sha = commit(name)?;
+        let new = f.engine.policy_at(&f.name, &sha)?;
+        assert_ne!(new, old);
+        assert_eq!(f.engine.doctor_at(&f.name, None)?["policy_sha256"], new);
+        old = new;
+    }
+    fs::write(f.source.join("ordinary"), "change")?;
+    let changed = commit("ordinary")?;
+    assert_eq!(old, f.engine.policy_at(&f.name, &changed)?);
+    let first_policy = f.client.call(Message::Doctor {
+        repo: f.name.clone(),
+        sha: Some(first.clone()),
+    })?;
+    assert_eq!(
+        first_policy["policy_sha256"],
+        f.engine.policy_at(&f.name, &first)?
+    );
+    assert_ne!(first_policy["policy_sha256"], old);
+    fs::remove_file(f.source.join("ci-graph.toml"))?;
+    std::os::unix::fs::symlink("ordinary", f.source.join("ci-graph.toml"))?;
+    let link = commit("ci-graph.toml")?;
+    assert!(f.engine.policy_at(&f.name, &link).is_err());
+    Ok(())
+}
+
+fn gate_fixture(f: &Fixture, outcome: &str, code: u8) -> Result<(Engine, Job)> {
+    let mut cfg = f.engine.registry.clone();
+    let repo = cfg.repos.get_mut(&f.name).unwrap();
+    repo.verification = Some(verdict::Verification {
+        compiler: "/usr/bin/true".into(),
+        binary: "out/app".into(),
+        stages: vec!["check".into(), "test".into()],
+    });
+    let script = r#"
+        mkdir out
+        printf candidate >out/app
+        hash=$(sha256sum out/app)
+        cat >"$LOCAL_CI_VERDICT_PATH.tmp" <<JSON
+{
+  "schema":"ci.verdict.v1","job_id":$LOCAL_CI_JOB_ID,"attempt":$LOCAL_CI_ATTEMPT,
+  "sha":"$LOCAL_CI_BUILD_SHA","tree":"$LOCAL_CI_BUILD_TREE",
+  "verification_policy_sha256":"$LOCAL_CI_VERIFICATION_POLICY_SHA256",
+  "compiler_sha256":"$LOCAL_CI_COMPILER_SHA256","plan_sha256":"$LOCAL_CI_PLAN_SHA256",
+  "binary_sha256":"${hash%% *}","verdict":"$1","duration_ms":12,
+  "stages":[
+    {"name":"check","verdict":"passed","duration_ms":5,"cpu_ms":6,"peak_rss_bytes":8192,"cache_hits":1},
+    {"name":"test","verdict":"$1","duration_ms":5,"cpu_ms":null,"peak_rss_bytes":null,"cache_hits":null}
+  ],
+  "work_units":{"sql_queries":1000000000,"migration_steps":null,"max_cone_depth":null,"max_reachable_tests":25,"test_only_count":0},
+  "cli_replay_token":"bt1_cli","verify_replay_token":"bt1_example","cleanup":{"dangling_paths":[]}
+}
+JSON
+        mv "$LOCAL_CI_VERDICT_PATH.tmp" "$LOCAL_CI_VERDICT_PATH"
+        exit "$2"
+    "#;
+    repo.check = vec![
+        "/usr/bin/bash".into(),
+        "-ec".into(),
+        script.into(),
+        "gate".into(),
+        outcome.into(),
+        code.to_string(),
+    ];
+    cfg.validate()?;
+    let engine = Engine::open(&f.data, cfg, key(), None, owner(), digest(b"runner"))?;
+    f.publish(&engine, &f.query("main")?, true)?;
+    let job = engine.claim(&f.name)?.context("missing gate job")?;
+    Ok((engine, job))
+}
+
+fn run_gate(dir: &Path) -> Result<()> {
+    let req = read_json(&dir.join("request.json"))?;
+    let result = runner::execute(dir, &req, 1);
+    let exit = match &result {
+        Ok(()) => 0,
+        Err(error) => error
+            .downcast_ref::<verdict::Outcome>()
+            .map_or(2, |v| v.exit()),
+    };
+    verdict::record_exit(dir, &req, Some(i32::from(exit)))?;
+    result
+}
+
+#[test]
+fn signed_verdict_reconciles_terminal_process_identity_and_cleanup() -> Result<()> {
+    for (outcome, code) in [
+        ("passed", 0),
+        ("rejected", 1),
+        ("stalled", 66),
+        ("infra_error", 2),
+    ] {
+        let f = Fixture::new("example")?;
+        let (engine, job) = gate_fixture(&f, outcome, code)?;
+        let dir = f.data.join("jobs").join(job.job_id.to_string());
+        engine.run_job(&job, |_| run_gate(&dir))?;
+        assert!(!runner::has_scratch(&f.data, job.job_id)?);
+        let proof = engine.lookup(&f.query("main")?)?.unwrap();
+        assert_eq!(
+            proof.job.state,
+            if code == 0 {
+                State::Passed
+            } else {
+                State::Failed
+            }
+        );
+        let signed = proof.receipt.unwrap();
+        signed.verify(key().public_key().as_ref(), &job.identity, false)?;
+        let gate = json!(signed.payload.gate);
+        assert_eq!(gate["verdict"], outcome);
+        assert_eq!(gate["work_units"]["sql_queries"], 1_000_000_000);
+        assert_eq!(gate["cli_replay_token"], "bt1_cli");
+        assert_eq!(gate["verify_replay_token"], "bt1_example");
+        let mut tampered = json!(signed);
+        tampered["payload"]["gate"]["duration_ms"] = json!(88);
+        assert!(serde_json::from_value::<Receipt>(tampered)?
+            .verify(key().public_key().as_ref(), &job.identity, false)
+            .is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_or_mismatched_envelopes_never_authorize_a_pass() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let (engine, job) = gate_fixture(&f, "passed", 0)?;
+    let dir = f.data.join("jobs").join(job.job_id.to_string());
+    engine.run_job(&job, |_| {
+        run_gate(&dir)?;
+        let req: runner::Request = read_json(&dir.join("request.json"))?;
+        let plan = req.verification.as_ref().unwrap();
+        let raw: Value = read_json(&dir.join("tmp/verified.json"))?;
+        let accept = |value| -> Result<()> {
+            let envelope: verdict::Envelope = serde_json::from_value(value)?;
+            envelope.validate(job.job_id, &job.identity, plan)?;
+            envelope.reconcile(Some(0))
+        };
+        accept(raw.clone())?;
+        for (key, value) in [
+            ("/schema", json!("ci.verdict.v2")),
+            ("/job_id", json!(2)),
+            ("/attempt", json!(3)),
+            ("/sha", json!("0".repeat(40))),
+            ("/tree", json!("0".repeat(40))),
+            ("/verification_policy_sha256", json!("0".repeat(64))),
+            ("/plan_sha256", json!("0".repeat(64))),
+            ("/compiler_sha256", json!("0".repeat(64))),
+            ("/binary_sha256", Value::Null),
+            ("/cleanup/dangling_paths", json!(["out/leftover"])),
+            ("/stages", json!([])),
+            ("/stages/0/verdict", json!("rejected")),
+            ("/stages/1/name", json!("check")),
+            ("/cli_replay_token", json!("")),
+            ("/verify_replay_token", json!(" ")),
+            ("/work_units/test_only_count", json!(-1)),
+            ("/stages/1/duration_ms", json!(99)),
+        ] {
+            let mut bad = raw.clone();
+            *bad.pointer_mut(key).unwrap() = value;
+            assert!(accept(bad).is_err(), "unexpectedly accepted {key}");
+        }
+        let mut missing = raw;
+        missing.as_object_mut().unwrap().remove("cli_replay_token");
+        assert!(accept(missing).is_err());
+        fs::write(dir.join("src/out/app"), b"replaced")?;
+        Ok(())
+    })?;
+    let proof = engine.lookup(&f.query("main")?)?.unwrap();
+    assert_eq!(proof.job.state, State::Failed);
+    assert!(proof.receipt.unwrap().payload.gate.is_none());
+    Ok(())
+}
+
+#[test]
+fn zero_exit_without_exact_success_and_missing_verdict_both_fail() -> Result<()> {
+    for (outcome, code) in [("passed", 1), ("rejected", 0), ("missing", 0)] {
+        let f = Fixture::new("example")?;
+        let (engine, job) = gate_fixture(&f, outcome, code)?;
+        let dir = f.data.join("jobs").join(job.job_id.to_string());
+        engine.run_job(&job, |_| {
+            if outcome == "missing" {
+                Ok(())
+            } else {
+                run_gate(&dir)
+            }
+        })?;
+        let proof = engine.lookup(&f.query("main")?)?.unwrap();
+        assert_eq!(proof.job.state, State::Failed);
+        assert!(proof.receipt.unwrap().payload.gate.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn rotating_the_current_policy_never_requeues_historical_main() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let first = f.claim("main")?;
+    let mut historical = f.query("main")?;
+    historical.prior_sha = Some(first.identity.revision.prior_sha.clone());
+    f.engine.finish(&first, Ok(None))?;
+    vcs::git(&f.source, &["reset", "--hard", "topic"])?;
+    f.advance()?;
+    let second = f.engine.claim(&f.name)?.unwrap();
+    f.engine.finish(&second, Ok(None))?;
+    let mut changed = Registry::read(&f.config)?;
+    changed.repos.get_mut(&f.name).unwrap().check = vec!["false".into()];
+    let engine = Engine::open(&f.data, changed, key(), None, owner(), digest(b"engine"))?;
+    assert!(engine.submit(historical.clone(), false).is_err());
+    assert!(engine.submit(historical.clone(), true).is_err());
+    assert_eq!(
+        engine.lookup(&historical)?.unwrap().job.state,
+        State::Superseded
+    );
+    let current = engine.claim(&f.name)?.unwrap();
+    assert_eq!(current.identity.run_id, second.identity.run_id);
+    assert_eq!(current.identity.attempt, 2);
+    assert!(!engine.prior_seal(&current.identity.revision).passed);
+    let ledger = engine.ledger.lock().unwrap();
+    ledger.check_history()?;
+    assert_eq!(ledger.landings.len(), 2);
+    assert_eq!(ledger.jobs.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn smart_gate_never_falls_back_to_an_older_pass_after_a_retry() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let first = f.claim("main")?;
+    f.engine.finish(&first, Ok(None))?;
+    let mut next = first.identity.revision.clone();
+    next.prior_sha = next.sha;
+    next.sha = vcs::rev(&f.source, "topic")?;
+    next.tree = vcs::git(&f.source, &["rev-parse", "topic^{tree}"])?;
+    assert!(f.engine.prior_seal(&next).passed);
+    f.engine.submit(f.query("main")?, true)?;
+    assert!(!f.engine.prior_seal(&next).passed);
+    let retry = f.engine.claim(&f.name)?.unwrap();
+    f.engine.finish(&retry, Err(anyhow!("rejected")))?;
+    assert!(!f.engine.prior_seal(&next).passed);
     Ok(())
 }

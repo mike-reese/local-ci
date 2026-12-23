@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Formal verification runner for local-ci (V-01..V-11).
+# Formal verification runner for local-ci (V-01..V-12).
 # Conventions:
 #   - EVERYSTATE resolution (env -> PATH -> mise shims -> /usr/local/lib/local-ci/tools/bin -> ~/.cargo/bin)
 #   - clean env invocation with EVERYSTATE_STEP_CACHE=off default and explicit -workers
@@ -208,8 +208,17 @@ if (( AUDIT_VERIFIERS == 1 )); then
             contiguous_prior_pass_enables_smart_gate_and_sealed_artifact_carry_forward
         cargo test --locked --lib \
             classify_deploy_paths_matches_fail_closed_rules
+        cargo test --locked --lib -- \
+            runner_upgrade_preserves_the_signed_policy_and_rotation_requeues_once \
+            rotating_the_current_policy_never_requeues_historical_main \
+            policy_hash_tracks_committed_graph_and_config_but_ignores_unrelated_source \
+            signed_verdict_reconciles_terminal_process_identity_and_cleanup \
+            malformed_or_mismatched_envelopes_never_authorize_a_pass \
+            zero_exit_without_exact_success_and_missing_verdict_both_fail \
+            prior_version_signatures_preserve_exact_payload_bytes \
+            smart_gate_never_falls_back_to_an_older_pass_after_a_retry
     )
-    rust_pass=4
+    rust_pass=12
 fi
 
 elapsed=$(( $(date +%s) - started_at ))

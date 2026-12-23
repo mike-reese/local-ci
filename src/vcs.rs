@@ -347,3 +347,50 @@ pub fn run(client: &crate::ipc::Client, v: &Vcs, name: &str, repo: &Repo) -> Res
         }
     }
 }
+
+/// Read policy material from the exact commit without following checkout links.
+pub fn verification_files(
+    repo: &Path,
+    sha: &str,
+    owner: Option<u32>,
+) -> Result<Vec<(String, String)>> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::process::CommandExt;
+    ensure!(lower_hex(sha, 40), "invalid policy revision");
+    let command = || {
+        let mut cmd = git_command(repo);
+        if let Some(uid) = owner {
+            cmd.gid(uid).uid(uid);
+        }
+        cmd
+    };
+    let entries =
+        checked(command().args(["ls-tree", "-z", sha, "--", "ci-graph.toml", "local-ci.toml"]))?;
+    let mut files = vec![];
+    for entry in entries.split_terminator('\0') {
+        let (header, name) = entry.split_once('\t').context("invalid policy entry")?;
+        let fields: Vec<_> = header.split_whitespace().collect();
+        ensure!(
+            matches!(name, "ci-graph.toml" | "local-ci.toml")
+                && fields.len() == 3
+                && matches!(fields[0], "100644" | "100755")
+                && fields[1] == "blob"
+                && lower_hex(fields[2], 40),
+            "invalid committed policy file"
+        );
+        let mut blob = command()
+            .args(["cat-file", "blob", fields[2]])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut hash = Sha256::new();
+        let read = std::io::copy(&mut blob.stdout.take().unwrap(), &mut hash);
+        let status = blob.wait()?;
+        read?;
+        ensure!(
+            status.success(),
+            "cannot read committed verification policy"
+        );
+        files.push((name.to_owned(), hex::encode(hash.finalize())));
+    }
+    Ok(files)
+}

@@ -194,6 +194,8 @@ Before starting the coordinator, run the installed binary as root in the daemon'
 
 The command checks the installed executable, registry, accounts, source branches, signing key pair, configured compilers and fetch helpers, ledger history, job volume and dependency stores. It reads the same paths as the daemon. It never reconciles interrupted jobs or writes to the ledger. Success reports `ok`, repository and job counts, and `runner_binary_sha256`. An error returns exit code 2. The worker still checks its own permissions and isolation at launch.
 
+Use `preflight --receipts --json` to audit a staged history. The command verifies signatures, job identities and verdicts for terminal receipts. A missing passing receipt or malformed receipt stops the audit. The report lists `verified_receipts`, `verified_passes`, `verified_failures`, `unsigned_failures`, `skipped_active` and `skipped_superseded`. Interrupted failures can lack signed evidence. This audit checks historical signatures. Deployment additionally checks the current policy and sealed files.
+
 For a systemd worker with a read-only filesystem, bind the entire `/var/lib/local-ci/jobs/%i` directory writable along with `/var/lib/local-ci/cache/targets`. The root-owned job directory and request remain protected by their file modes. Separate bind mounts for `tmp` or `out` cross the mount boundary that the worker checks when opening scratch and verdict files.
 
 The following environment variables configure paths and hooks.

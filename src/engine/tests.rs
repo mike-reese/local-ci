@@ -3528,7 +3528,7 @@ fn preflight_validates_storage_without_reconciling_a_running_job() -> Result<()>
         binary: digest(b"runner"),
     };
     let path = f.data.join("ledger.json");
-    assert_eq!(install.inspect(&f.data)?["jobs"], 0);
+    assert_eq!(install.inspect(&f.data, false)?["jobs"], 0);
     assert!(!path.exists());
 
     let job = f.claim("main")?;
@@ -3539,13 +3539,13 @@ fn preflight_validates_storage_without_reconciling_a_running_job() -> Result<()>
     fs::write(&marker, b"running")?;
     let before = fs::read(&path)?;
     assert_eq!(
-        install.inspect(&f.data)?,
+        install.inspect(&f.data, false)?,
         json!({"ok": true, "repositories": 1, "jobs": 1, "runner_binary_sha256": digest(b"runner")})
     );
     let store = f.data.join("cache/dependencies/pnpm");
     let hidden = f.data.join("offline");
     fs::rename(&store, &hidden)?;
-    assert!(install.inspect(&f.data).is_err());
+    assert!(install.inspect(&f.data, false).is_err());
     fs::rename(hidden, store)?;
     assert_eq!(fs::read(&path)?, before);
     assert_eq!(fs::read(marker)?, b"running");
@@ -3553,7 +3553,7 @@ fn preflight_validates_storage_without_reconciling_a_running_job() -> Result<()>
     let mut broken: Value = serde_json::from_slice(&before)?;
     broken["landings"] = json!([]);
     fs::write(&path, serde_json::to_vec(&broken)?)?;
-    let error = install.inspect(&f.data).unwrap_err();
+    let error = install.inspect(&f.data, false).unwrap_err();
     assert!(error.to_string().contains("missing landing history"));
     Ok(())
 }
@@ -3849,5 +3849,39 @@ fn smart_gate_never_falls_back_to_an_older_pass_after_a_retry() -> Result<()> {
     let retry = f.engine.claim(&f.name)?.unwrap();
     f.engine.finish(&retry, Err(anyhow!("rejected")))?;
     assert!(!f.engine.prior_seal(&next).passed);
+    Ok(())
+}
+
+#[test]
+fn preflight_authenticates_history_without_changing_any_attempt() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let mut install = Installation {
+        registry: f.engine.registry.clone(),
+        key: key(),
+        owner: owner(),
+        builder: owner() + 1,
+        binary: digest(b"runner"),
+    };
+    let job = f.claim("main")?;
+    f.engine.finish(&job, Ok(None))?;
+    let failed = f.claim("topic")?;
+    f.engine.finish(&failed, Err(anyhow!("failed")))?;
+    f.claim("next")?;
+    let path = f.data.join("ledger.json");
+    let before = fs::read(&path)?;
+    let report = install.inspect(&f.data, true)?;
+    assert_eq!(report["verified_receipts"], 2);
+    assert_eq!(report["verified_passes"], 1);
+    assert_eq!(report["verified_failures"], 1);
+    assert_eq!(report["skipped_active"], 1);
+    assert_eq!(report["skipped_superseded"], 0);
+    fs::remove_file(f.engine.path(&failed))?;
+    assert_eq!(install.inspect(&f.data, true)?["unsigned_failures"], 1);
+    install.key = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+    assert!(install.inspect(&f.data, true).is_err());
+    install.key = key();
+    fs::remove_file(f.engine.path(&job))?;
+    assert!(install.inspect(&f.data, true).is_err());
+    assert_eq!(fs::read(&path)?, before);
     Ok(())
 }

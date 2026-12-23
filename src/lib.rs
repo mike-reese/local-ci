@@ -79,7 +79,11 @@ enum Action {
         appear_window: Duration,
     },
     #[command(about = "Check the installed coordinator and its data without starting any jobs")]
-    Preflight,
+    Preflight {
+        /// Also authenticate terminal receipts against the signing key and ledger
+        #[arg(long)]
+        receipts: bool,
+    },
     Daemon,
     Worker {
         job_id: u64,
@@ -349,12 +353,12 @@ fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value>
 
 fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
     match cli.action {
-        Action::Preflight => {
+        Action::Preflight { receipts } => {
             ensure!(
                 cli.config.is_none() && cli.state_dir.is_none(),
                 "preflight checks the installed configuration and state only"
             );
-            return Ok((engine::Engine::preflight()?, true));
+            return Ok((engine::Engine::preflight(receipts)?, true));
         }
         Action::Daemon => {
             ipc::daemon()?;
@@ -412,7 +416,7 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
     };
     let response = match cli.action {
         Action::Direct(_)
-        | Action::Preflight
+        | Action::Preflight { .. }
         | Action::Daemon
         | Action::Worker { .. }
         | Action::WorkerSteps { .. }

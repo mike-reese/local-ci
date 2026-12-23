@@ -38,6 +38,40 @@ pub struct Job {
     pub reason: String,
 }
 
+impl Job {
+    fn receipt_path(&self, data: &Path) -> PathBuf {
+        data.join("receipts")
+            .join(&self.identity.revision.repo)
+            .join(format!("{}.json", self.job_id))
+    }
+
+    fn authenticate(&self, data: &Path, registry: &Registry, public: &[u8]) -> Result<Receipt> {
+        let path = self.receipt_path(data);
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o777 == 0o600,
+            "untrusted receipt"
+        );
+        let raw = fs::read(&path)?;
+        let signed: Receipt = serde_json::from_slice(&raw)?;
+        ensure!(
+            serde_json::from_slice::<Value>(&raw)? == serde_json::to_value(&signed)?,
+            "invalid receipt shape"
+        );
+        let repo = registry.repo(&self.identity.revision.repo)?;
+        let require_artifacts = repo.requires_sealed_artifacts(self.identity.revision.scope);
+        signed.verify(public, &self.identity, require_artifacts)?;
+        ensure!(
+            signed.payload.job_id.is_none_or(|id| id == self.job_id),
+            "receipt job mismatch"
+        );
+        Ok(signed)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Selector {
@@ -299,21 +333,69 @@ impl Installation {
         })
     }
 
-    fn inspect(&self, data: &Path) -> Result<Value> {
+    fn inspect(&self, data: &Path, receipts: bool) -> Result<Value> {
         let ledger = Ledger::read(data)?;
         runner::check_storage(data, self.registry.repos.values().any(|repo| repo.pnpm))?;
-        Ok(json!({
+        let mut summary = json!({
             "ok": true,
             "repositories": self.registry.repos.len(),
             "jobs": ledger.jobs.len(),
             "runner_binary_sha256": self.binary
-        }))
+        });
+        if receipts {
+            let mut audit = ReceiptAudit::default();
+            for job in ledger.jobs {
+                self.registry.repo(&job.identity.revision.repo)?;
+                match job.state {
+                    State::Queued | State::Running => audit.skipped_active += 1,
+                    State::Superseded => audit.skipped_superseded += 1,
+                    State::Failed
+                        if matches!(job.receipt_path(data).symlink_metadata(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound) =>
+                    {
+                        audit.unsigned_failures += 1;
+                    }
+                    State::Passed | State::Failed => {
+                        let receipt = job
+                            .authenticate(data, &self.registry, self.key.public_key().as_ref())
+                            .with_context(|| format!("checking receipt for job {}", job.job_id))?;
+                        ensure!(
+                            (receipt.payload.verdict == Verdict::Passed)
+                                == (job.state == State::Passed),
+                            "receipt disagrees with job {}",
+                            job.job_id
+                        );
+                        if job.state == State::Passed {
+                            audit.verified_passes += 1;
+                        } else {
+                            audit.verified_failures += 1;
+                        }
+                        audit.verified_receipts += 1;
+                    }
+                }
+            }
+            summary
+                .as_object_mut()
+                .unwrap()
+                .extend(serde_json::to_value(audit)?.as_object().unwrap().clone());
+        }
+        Ok(summary)
     }
 }
 
+#[derive(Default, Serialize)]
+struct ReceiptAudit {
+    verified_receipts: usize,
+    verified_passes: usize,
+    verified_failures: usize,
+    unsigned_failures: usize,
+    skipped_active: usize,
+    skipped_superseded: usize,
+}
+
 impl Engine {
-    pub fn preflight() -> Result<Value> {
-        Installation::read()?.inspect(Path::new(DATA))
+    pub fn preflight(receipts: bool) -> Result<Value> {
+        Installation::read()?.inspect(Path::new(DATA), receipts)
     }
 
     pub fn production() -> Result<Self> {
@@ -478,39 +560,14 @@ impl Engine {
     }
 
     fn path(&self, job: &Job) -> PathBuf {
-        self.data
-            .join("receipts")
-            .join(&job.identity.revision.repo)
-            .join(format!("{}.json", job.job_id))
+        job.receipt_path(&self.data)
     }
 
     fn read_receipt(&self, job: &Job) -> Result<Receipt> {
-        let path = self.path(job);
-        let meta = path.symlink_metadata()?;
-        ensure!(
-            meta.is_file()
-                && meta.nlink() == 1
-                && meta.uid() == rustix::process::geteuid().as_raw()
-                && meta.mode() & 0o777 == 0o600,
-            "untrusted receipt"
-        );
-        let raw = fs::read(&path)?;
-        let signed: Receipt = serde_json::from_slice(&raw)?;
-        ensure!(
-            serde_json::from_slice::<Value>(&raw)? == serde_json::to_value(&signed)?,
-            "invalid receipt shape"
-        );
+        let signed =
+            job.authenticate(&self.data, &self.registry, self.key.public_key().as_ref())?;
         let repo = self.registry.repo(&job.identity.revision.repo)?;
         let require_artifacts = repo.requires_sealed_artifacts(job.identity.revision.scope);
-        signed.verify(
-            self.key.public_key().as_ref(),
-            &job.identity,
-            require_artifacts,
-        )?;
-        ensure!(
-            signed.payload.job_id.is_none_or(|id| id == job.job_id),
-            "receipt job mismatch"
-        );
         if signed.payload.verdict == Verdict::Passed {
             if let Some(plan) = verdict::Plan::for_job(repo, &job.identity)? {
                 signed

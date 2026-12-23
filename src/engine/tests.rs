@@ -917,6 +917,7 @@ fn landed_worker_without_prior_pass_sets_full_gate_env() -> Result<()> {
         repo,
         owner(),
         runner::PriorSeal::default(),
+        false,
     )?;
     let mut request: runner::Request = read_json(&dir.join("request.json"))?;
     request.steps = vec![vec![
@@ -1692,6 +1693,7 @@ fn restart_cleans_superseded_running_review_once() -> Result<()> {
         repo,
         owner(),
         runner::PriorSeal::default(),
+        false,
     )?;
     vcs::git(&f.source, &["update-ref", "refs/heads/topic", MAIN])?;
     let next = f.client.submit(f.query("topic")?, false)?;
@@ -1749,6 +1751,7 @@ fn review_job_omits_full_gate_env() -> Result<()> {
         repo,
         owner(),
         runner::PriorSeal::default(),
+        false,
     )?;
     let mut request: runner::Request = read_json(&dir.join("request.json"))?;
     request.steps = vec![vec![
@@ -1802,6 +1805,7 @@ fn isolated_worker_copies_offline_sources_without_shared_writes() -> Result<()> 
         repo,
         owner(),
         runner::PriorSeal::default(),
+        false,
     )?;
     let mut request: runner::Request = read_json(&dir.join("request.json"))?;
     request.steps = vec![vec![
@@ -3195,6 +3199,7 @@ fn contiguous_prior_pass_enables_smart_gate_and_sealed_artifact_carry_forward() 
         repo,
         owner(),
         p2.clone(),
+        false,
     )?;
     assert_eq!(
         fs::read(third_dir.join("out/.prior-app"))?,

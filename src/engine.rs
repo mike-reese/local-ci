@@ -1159,7 +1159,8 @@ impl Engine {
         let prior = job.prior(self);
         let (dir, lease) = {
             let _guard = self.admission[&r.repo].lock().unwrap();
-            if job.candidate().is_some() {
+            let preparing = job.candidate().is_some();
+            if preparing {
                 let current = self.ledger.lock().unwrap();
                 let current = &current.jobs[(job.job_id - 1) as usize];
                 ensure!(
@@ -1174,6 +1175,7 @@ impl Engine {
                 repo,
                 self.builder,
                 prior.clone(),
+                preparing,
             )?
         };
         let result = launch(job.job_id);

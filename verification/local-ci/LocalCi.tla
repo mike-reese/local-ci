@@ -1,5 +1,5 @@
 ---------------------------- MODULE LocalCi ----------------------------
-(* Formal state machine of local-ci (V-01..V-13).
+(* Formal state machine of local-ci (V-01..V-14).
    Tagged-sum mode splits four orthogonal planes without Cartesian blowup:
      1. mode = "lifecycle": coordinator ledger, continuous landing journal,
         per-repo single-runner claim, restart reconciliation, immutable
@@ -38,7 +38,8 @@ DeployRank(k) ==
 
 (* Neutral zero values for the inactive mode keep state space compact. *)
 EmptyLifecycle ==
-    [prep |-> [phase |-> 0, jobs |-> 0, starts |-> 0, state |-> "none",
+    [preparing |-> FALSE,
+     prep |-> [phase |-> 0, jobs |-> 0, starts |-> 0, state |-> "none",
                landed |-> FALSE, receipts |-> 0, ack |-> 0, fault |-> "none"],
      contract |-> [phase |-> 0, terminal |-> "none", change |-> "none",
                    current |-> FALSE, workerExit |-> 2, signedPass |-> FALSE, reused |-> FALSE,
@@ -147,6 +148,7 @@ LcClaimLanded(r, k, policyMatch, reqKind) ==
                ELSE IF priorValid THEN reqKind
                ELSE "restart"
        IN lc' = [lc EXCEPT
+            !.preparing = Broken = "V-14a",
             !.jobState[r][k] = "running",
             !.gateMode[r][k] = chosenGate,
             !.gatePolicyMatched[r][k] = policyMatch,
@@ -163,6 +165,7 @@ LcClaimReview(r) ==
     /\ ~lc.reviewRunning[r]
     /\ (~LcHasRunning(lc, r) \/ Broken = "V-01a")
     /\ lc' = [lc EXCEPT
+        !.preparing = Broken = "V-14b",
         !.reviewRunning[r] = TRUE,
         !.leasedTarget[r] = TRUE,
         !.targetPresent[r] = TRUE]
@@ -413,10 +416,11 @@ PrepReplay ==
     /\ lc' = [lc EXCEPT !.prep.phase = 2, !.prep.jobs = IF Broken = "V-13a" THEN 2 ELSE 1]
     /\ UNCHANGED <<mode, sb>>
 
-PrepClaim(stop) ==
+PrepClaim(stop, speculative) ==
     /\ mode = "preparation"
     /\ P.phase = 2
     /\ lc' = [lc EXCEPT !.prep.phase = 3, !.prep.starts = IF stop THEN 0 ELSE 1,
+                         !.preparing = ~stop /\ (IF speculative THEN Broken # "V-14c" ELSE Broken # "V-14d"),
                          !.prep.state = IF stop THEN "cancelled" ELSE "running"]
     /\ UNCHANGED <<mode, sb>>
 
@@ -494,7 +498,7 @@ Next ==
     \/ VerificationDone
     \/ PrepSubmit
     \/ PrepReplay
-    \/ \E stop \in BOOLEAN : PrepClaim(stop)
+    \/ \E stop, speculative \in BOOLEAN : PrepClaim(stop, speculative)
     \/ \E result \in {"passed","failed","stopping","cancelled","invalidated"} : PrepFinish(result)
     \/ \E fault \in PrepFaults : PrepLand(fault)
     \/ PrepRepeatLanding
@@ -503,7 +507,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 (* =====================================================================
-   SAFETY INVARIANTS (V-01..V-13)
+   SAFETY INVARIANTS (V-01..V-14)
    ===================================================================== *)
 
 (* V-01: At most one Running job per repository (engine.rs::claim). *)
@@ -630,5 +634,12 @@ V13_ExactPreparationPromotion ==
             /\ P.landed = (P.state = "passed" /\ P.fault = "none")
             /\ (P.landed => P.ack = 1 /\ P.jobs = 1 /\ P.starts = 1 /\ P.receipts = 1)
             /\ (~P.landed => P.ack = 2 /\ P.jobs = 2 /\ P.receipts = 0))
+
+(* V-14: Engine::build derives the worker request marker from the job at
+   staging. Promotion preserves the original request. The marker conveys
+   cache isolation intent and does not participate in admission. *)
+V14_StagingPreparationMarker ==
+    /\ (mode = "lifecycle" => ~lc.preparing)
+    /\ (mode = "preparation" => lc.preparing = (P.starts > 0))
 
 ========================================================================

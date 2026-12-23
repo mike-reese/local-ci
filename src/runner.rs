@@ -41,6 +41,8 @@ pub struct PriorSeal {
 #[serde(deny_unknown_fields)]
 pub struct Request {
     pub job_id: u64,
+    #[serde(default)]
+    pub preparing: bool,
     pub identity: Identity,
     pub target: PathBuf,
     pub steps: Vec<Vec<String>>,
@@ -763,6 +765,7 @@ pub fn stage(
     repo: &Repo,
     builder: u32,
     prior: PriorSeal,
+    preparing: bool,
 ) -> Result<(PathBuf, gc::Lease)> {
     let dir = data.join("jobs").join(job.to_string());
     fs::create_dir(&dir)?;
@@ -811,6 +814,7 @@ pub fn stage(
     }
     let req = Request {
         job_id: job,
+        preparing,
         identity: id.clone(),
         target: target.clone(),
         steps: steps(repo, id),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Formal verification runner for local-ci (V-01..V-13).
+# Formal verification runner for local-ci (V-01..V-14).
 # Conventions:
 #   - EVERYSTATE resolution (env -> PATH -> mise shims -> /usr/local/lib/local-ci/tools/bin -> ~/.cargo/bin)
 #   - clean env invocation with EVERYSTATE_STEP_CACHE=off default and explicit -workers
@@ -223,9 +223,10 @@ if (( AUDIT_VERIFIERS == 1 )); then
             prepare_falls_back_on_stale_policy_prior_pin_or_malformed_proof \
             prepare_reports_verified_failure_and_never_reuses_a_failed_attempt \
             prepare_prioritizes_required_jobs_and_holds_a_stale_runner_until_cleanup \
-            prepare_concurrent_submissions_and_interrupted_publication_preserve_exact_receipt
+            prepare_concurrent_submissions_and_interrupted_publication_preserve_exact_receipt \
+            prepare_worker_request_marks_only_unpromoted_candidates
     )
-    rust_pass=19
+    rust_pass=20
 fi
 
 elapsed=$(( $(date +%s) - started_at ))

@@ -94,6 +94,8 @@ To stop this job, run `local-ci prepare-cancel --repo . --job-id "$id" --request
 
 `prepare-status` returns 0 for active and passed jobs, 1 for terminal failures and invalidations, and 2 for invalid requests or an unavailable coordinator. Only a verified rejection reports `rejected`. Infrastructure failures and stalls carry distinct outcomes. Cancellation is acknowledged only after the worker has stopped and scratch has been removed. Retry a stopping cancellation with the same ID and key.
 
+The coordinator always writes a boolean `preparing` in the read-only `/tmp/ci/request.json`. Both required and speculative candidates have `preparing: true`. Ordinary landed and review jobs have `preparing: false`. Promotion leaves the original request unchanged. Workers decode an older request without the field as false. Use the marker to separate candidate cache writes. It grants no permission to publish or deploy.
+
 Preparation runs the landed plan in the normal worker. Its private signature binds the request, prior attempt and sealed files. Ordinary status and deployment cannot use it. After publication, the coordinator checks the exact current main tip, pin, base, tree, policy, prior evidence, artifacts and signature. A match reuses the job, run and attempt and signs its unchanged payload for landing. Repeating that publication returns the same acknowledgment. A mismatch queues an ordinary build. No preparation command moves main.
 
 ## Architecture
@@ -235,7 +237,7 @@ The following environment variables configure paths and hooks.
 
 ## Formal verification
 
-`verification/local-ci/LocalCi.tla` models coordinator lifecycle, sandbox cache isolation and verification evidence. With deadlock checking enabled, `everystate` 0.4.1 checks all 13 invariants over 6,813 generated states and 2,599 distinct states. Each of 46 mutations must fail on its designated invariant.
+`verification/local-ci/LocalCi.tla` models coordinator lifecycle, sandbox cache isolation and verification evidence. With deadlock checking enabled, `everystate` 0.4.1 checks all 14 invariants over 6,815 generated states and 2,599 distinct states. Each of 50 mutations must fail on its designated invariant.
 
 | Property | Invariant enforced | Broken variants caught |
 |---|---|---|
@@ -252,6 +254,7 @@ The following environment variables configure paths and hooks.
 | `V-11` | Carrying forward sealed deploy artifacts requires a valid prior same-policy sealed pass and monotonic deploy classification. | `V-11a` |
 | `V-12` | Only a current tip can rotate to a new policy, with one new attempt and no duplicate landing or reuse of stale evidence. | `V-12a` through `V-12e` |
 | `V-13` | Only a sealed, current preparation can become a signed landing. Replayed requests and publications preserve job identity. | `V-13a` through `V-13q` |
+| `V-14` | Worker requests mark both kinds of preparation and leave ordinary landed and review jobs unmarked. | `V-14a` through `V-14d` |
 
 ## Quickstart
 
@@ -262,7 +265,7 @@ cargo fmt --check
 cargo test --locked
 ```
 
-Run the model checker and all 46 mutations with `everystate` 0.4.1 and `jq`.
+Run the model checker and all 50 mutations with `everystate` 0.4.1 and `jq`.
 
 ```sh
 verification/local-ci/verify.sh --check-broken

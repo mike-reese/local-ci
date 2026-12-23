@@ -420,3 +420,67 @@ fn prepare_concurrent_submissions_and_interrupted_publication_preserve_exact_rec
     assert!(recovered.claim(&f.name)?.is_none());
     Ok(())
 }
+
+#[test]
+fn prepare_worker_request_marks_only_unpromoted_candidates() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let c = Candidate::new(&f)?;
+    let request = |id: u64, expected: bool| -> Result<()> {
+        let path = f
+            .data
+            .join("jobs")
+            .join(id.to_string())
+            .join("request.json");
+        let mut raw: Value = read_json(&path)?;
+        assert_eq!(
+            raw["preparing"], expected,
+            "job {id} missing preparation marker"
+        );
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o444);
+        let decoded: runner::Request = serde_json::from_value(raw.clone())?;
+        assert_eq!(serde_json::to_value(decoded)?["preparing"], expected);
+        raw.as_object_mut().unwrap().remove("preparing");
+        let old: runner::Request = serde_json::from_value(raw.clone())?;
+        assert_eq!(serde_json::to_value(old)?["preparing"], false);
+        for wrong in [json!(null), json!("false"), json!(1)] {
+            raw["preparing"] = wrong;
+            assert!(serde_json::from_value::<runner::Request>(raw.clone()).is_err());
+        }
+        Ok(())
+    };
+    request(1, false)?;
+    let review = f.claim("topic")?;
+    execute_job(&f, &review)?;
+    request(review.job_id, false)?;
+    let sibling = "refs/land-queue/candidates/sibling";
+    let next = vcs::rev(&f.source, "next")?;
+    vcs::git(&f.source, &["update-ref", sibling, &next])?;
+    let speculative = f.engine.prepare(Prepare {
+        repo: f.name.clone(),
+        candidate: next,
+        base: c.base.clone(),
+        candidate_ref: sibling.into(),
+        request_key: Some("optional".into()),
+        speculative: true,
+    })?;
+    let (required, _) = c.prepare(&f, "required")?;
+    for reply in [required, speculative] {
+        let job = f.engine.claim(&f.name)?.unwrap();
+        assert_eq!(job.job_id, reply["job_id"]);
+        execute_job(&f, &job)?;
+        request(job.job_id, true)?;
+    }
+    c.move_main(&f)?;
+    f.advance()?;
+    let query = f.query("main")?;
+    let promoted = f.engine.lookup(&query)?.unwrap().job;
+    assert_eq!(promoted.state, State::Passed);
+    request(promoted.job_id, true)?;
+    f.engine.submit(query, true)?;
+    let retry = f.engine.claim(&f.name)?.unwrap();
+    assert_eq!(retry.identity.run_id, promoted.identity.run_id);
+    assert_eq!(retry.identity.attempt, 2);
+    execute_job(&f, &retry)?;
+    request(retry.job_id, false)?;
+    Ok(())
+}

@@ -82,6 +82,17 @@ fn same_landing(a: &Revision, b: &Revision) -> bool {
 }
 
 impl Ledger {
+    fn read(data: &Path) -> Result<Self> {
+        let path = data.join("ledger.json");
+        let ledger = if path.try_exists()? {
+            read_json::<Self>(&path).context("reading coordinator ledger")?
+        } else {
+            Self::default()
+        };
+        ledger.check_history()?;
+        Ok(ledger)
+    }
+
     fn check_history(&self) -> Result<()> {
         let mut landings = self.landings.iter();
         let mut tips = std::collections::BTreeMap::new();
@@ -219,9 +230,31 @@ pub struct Engine {
     ready: Condvar,
 }
 
-impl Engine {
-    pub fn production() -> Result<Self> {
-        ensure!(rustix::process::geteuid().is_root(), "daemon requires root");
+struct Installation {
+    registry: Registry,
+    key: Ed25519KeyPair,
+    owner: u32,
+    builder: u32,
+    binary: String,
+}
+
+fn check_installed_binary() -> Result<()> {
+    root_owned(Path::new(BIN), false)?;
+    let binary = fs::metadata(BIN)?;
+    let active = fs::metadata("/proc/self/exe")?;
+    ensure!(
+        binary.dev() == active.dev() && binary.ino() == active.ino(),
+        "installed worker changed, restart coordinator"
+    );
+    Ok(())
+}
+
+impl Installation {
+    fn read() -> Result<Self> {
+        ensure!(
+            rustix::process::geteuid().is_root(),
+            "coordinator requires root"
+        );
         let data = Path::new(DATA);
         let etc = Path::new(ETC);
         for dir in [
@@ -237,7 +270,10 @@ impl Engine {
         }
         let config = etc.join("repos.toml");
         root_owned(&config, false)?;
-        root_owned(Path::new(BIN), false)?;
+        for dir in Path::new(BIN).ancestors().skip(1) {
+            root_owned(dir, true)?;
+        }
+        check_installed_binary()?;
         let registry = Registry::read(&config)?;
         let owner_user = registry.resolved_owner_user()?;
         let builder_user = registry.resolved_builder_user();
@@ -249,15 +285,46 @@ impl Engine {
             if let Some(fetch) = &repo.network_fetch {
                 fetch.check_helper()?;
             }
+            if let Some(policy) = &repo.verification {
+                policy.compiler_hash(true)?;
+            }
             vcs::source_tip(repo, MAIN, Some(owner))?;
         }
-        Self::open(
-            data,
+        Ok(Self {
             registry,
-            load_key(etc)?,
-            Some(owner),
+            key: load_key(etc)?,
+            owner,
             builder,
-            hash_file(Path::new("/proc/self/exe"))?,
+            binary: hash_file(Path::new("/proc/self/exe"))?,
+        })
+    }
+
+    fn inspect(&self, data: &Path) -> Result<Value> {
+        let ledger = Ledger::read(data)?;
+        runner::check_storage(data, self.registry.repos.values().any(|repo| repo.pnpm))?;
+        Ok(json!({
+            "ok": true,
+            "repositories": self.registry.repos.len(),
+            "jobs": ledger.jobs.len(),
+            "runner_binary_sha256": self.binary
+        }))
+    }
+}
+
+impl Engine {
+    pub fn preflight() -> Result<Value> {
+        Installation::read()?.inspect(Path::new(DATA))
+    }
+
+    pub fn production() -> Result<Self> {
+        let install = Installation::read()?;
+        Self::open(
+            Path::new(DATA),
+            install.registry,
+            install.key,
+            Some(install.owner),
+            install.builder,
+            install.binary,
         )
     }
 
@@ -269,13 +336,7 @@ impl Engine {
         builder: u32,
         binary: String,
     ) -> Result<Self> {
-        let path = data.join("ledger.json");
-        let ledger: Ledger = if path.try_exists()? {
-            read_json(&path)?
-        } else {
-            Ledger::default()
-        };
-        ledger.check_history()?;
+        let ledger = Ledger::read(data)?;
         let admission = registry
             .repos
             .keys()
@@ -530,12 +591,7 @@ impl Engine {
                 serde_json::to_vec(current.repo(&r.repo)?)? == serde_json::to_vec(repo)?,
                 "installed policy changed, restart coordinator"
             );
-            let binary = fs::metadata(BIN)?;
-            let active = fs::metadata("/proc/self/exe")?;
-            ensure!(
-                binary.dev() == active.dev() && binary.ino() == active.ino(),
-                "installed worker changed, restart coordinator"
-            );
+            check_installed_binary()?;
         }
         Ok(self.policy_at(&r.repo, &r.sha)? == r.policy_sha256
             && ((!require_tip && r.scope == Scope::Landed)

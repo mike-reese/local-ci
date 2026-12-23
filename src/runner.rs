@@ -214,6 +214,13 @@ pub(crate) struct DependencyPlan {
     pub writable_copies: Vec<(PathBuf, PathBuf)>,
 }
 
+pub(crate) fn check_storage(data: &Path, pnpm: bool) -> Result<()> {
+    isolation::require_disk_storage(&File::open(data.join("jobs"))?)?;
+    plan_dependencies(data, &SandboxPaths::canonical().out, pnpm)
+        .context("validating offline dependency stores")?;
+    Ok(())
+}
+
 fn validate_store_tree(source: &Path) -> Result<()> {
     ensure!(
         source.symlink_metadata()?.is_dir(),

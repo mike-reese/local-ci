@@ -3518,6 +3518,47 @@ fn scratch_refuses_shared_or_substituted_paths_and_cleanup_preserves_foreign_dat
 }
 
 #[test]
+fn preflight_validates_storage_without_reconciling_a_running_job() -> Result<()> {
+    let f = Fixture::new("app")?;
+    let install = Installation {
+        registry: f.engine.registry.clone(),
+        key: key(),
+        owner: owner(),
+        builder: owner() + 1,
+        binary: digest(b"runner"),
+    };
+    let path = f.data.join("ledger.json");
+    assert_eq!(install.inspect(&f.data)?["jobs"], 0);
+    assert!(!path.exists());
+
+    let job = f.claim("main")?;
+    assert_eq!(job.state, State::Running);
+    let scratch = f.data.join("jobs").join(job.job_id.to_string()).join("tmp");
+    fs::create_dir_all(&scratch)?;
+    let marker = scratch.join("progress");
+    fs::write(&marker, b"running")?;
+    let before = fs::read(&path)?;
+    assert_eq!(
+        install.inspect(&f.data)?,
+        json!({"ok": true, "repositories": 1, "jobs": 1, "runner_binary_sha256": digest(b"runner")})
+    );
+    let store = f.data.join("cache/dependencies/pnpm");
+    let hidden = f.data.join("offline");
+    fs::rename(&store, &hidden)?;
+    assert!(install.inspect(&f.data).is_err());
+    fs::rename(hidden, store)?;
+    assert_eq!(fs::read(&path)?, before);
+    assert_eq!(fs::read(marker)?, b"running");
+
+    let mut broken: Value = serde_json::from_slice(&before)?;
+    broken["landings"] = json!([]);
+    fs::write(&path, serde_json::to_vec(&broken)?)?;
+    let error = install.inspect(&f.data).unwrap_err();
+    assert!(error.to_string().contains("missing landing history"));
+    Ok(())
+}
+
+#[test]
 fn worker_refuses_memory_backed_job_scratch() -> Result<()> {
     let shm = Path::new("/dev/shm");
     if !shm.is_dir() || rustix::fs::statfs(shm)?.f_type != libc::TMPFS_MAGIC {

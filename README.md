@@ -159,6 +159,16 @@ Keep `/var/lib/local-ci/jobs` on the intended disk-backed volume. The worker che
 
 ### Service settings
 
+Before starting the coordinator, run the installed binary as root in the daemon's filesystem namespace.
+
+```sh
+/usr/local/lib/local-ci/local-ci preflight --json
+```
+
+The command checks the installed executable, registry, accounts, source branches, signing key pair, configured compilers and fetch helpers, ledger history, job volume and dependency stores. It reads the same paths as the daemon. It never reconciles interrupted jobs or writes to the ledger. Success reports `ok`, repository and job counts, and `runner_binary_sha256`. An error returns exit code 2. The worker still checks its own permissions and isolation at launch.
+
+For a systemd worker with a read-only filesystem, bind the entire `/var/lib/local-ci/jobs/%i` directory writable along with `/var/lib/local-ci/cache/targets`. The root-owned job directory and request remain protected by their file modes. Separate bind mounts for `tmp` or `out` cross the mount boundary that the worker checks when opening scratch and verdict files.
+
 The following environment variables configure paths and hooks.
 
 - `LOCAL_CI_SOURCE_ROOT` sets the allowed parent directory for registered checkouts.

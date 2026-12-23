@@ -21,8 +21,17 @@ enum Phase {
     Build,
 }
 
-fn phase_scratch(dir: &Path, phase: Phase) -> Result<PathBuf> {
+pub(crate) fn require_disk_storage(dir: &File) -> Result<()> {
     const RAMFS_MAGIC: u32 = 0x8584_58f6;
+    let magic = rustix::fs::fstatfs(dir)?.f_type as u32;
+    ensure!(
+        magic != libc::TMPFS_MAGIC as u32 && magic != RAMFS_MAGIC,
+        "job scratch requires disk storage"
+    );
+    Ok(())
+}
+
+fn phase_scratch(dir: &Path, phase: Phase) -> Result<PathBuf> {
     let root = dir.join("tmp");
     let parent = open(
         dir,
@@ -46,11 +55,7 @@ fn phase_scratch(dir: &Path, phase: Phase) -> Result<PathBuf> {
             && meta.mode() & 0o777 == 0o700,
         "invalid private job scratch"
     );
-    let magic = rustix::fs::fstatfs(&fd)?.f_type as u32;
-    ensure!(
-        magic != libc::TMPFS_MAGIC as u32 && magic != RAMFS_MAGIC,
-        "job scratch requires disk storage"
-    );
+    require_disk_storage(&fd)?;
     let name = match phase {
         Phase::Fetch => "fetch",
         Phase::Build => "build",

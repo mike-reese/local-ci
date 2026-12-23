@@ -45,12 +45,29 @@ fn idle_hooks_in_both_binaries_work_without_config_or_daemon() {
 fn missing_registry_and_unauthorized_entrypoints_fail_closed() {
     for args in [
         vec!["--json", "status"],
+        vec!["--json", "preflight"],
         vec!["--json", "daemon"],
         vec!["--json", "worker", "0"],
     ] {
         let (ok, value) = invoke(env!("CARGO_BIN_EXE_local-ci"), &args, None);
         assert!(!ok);
         assert!(value["error"].is_string());
+    }
+}
+
+#[test]
+fn preflight_rejects_client_path_overrides() {
+    for flag in ["--config", "--state-dir"] {
+        let (ok, response) = invoke(
+            env!("CARGO_BIN_EXE_local-ci"),
+            &["preflight", "--json", flag, "/unused"],
+            None,
+        );
+        assert!(!ok);
+        assert_eq!(
+            response["error"],
+            "preflight checks the installed configuration and state only"
+        );
     }
 }
 

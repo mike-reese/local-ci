@@ -484,3 +484,263 @@ fn prepare_worker_request_marks_only_unpromoted_candidates() -> Result<()> {
     request(retry.job_id, false)?;
     Ok(())
 }
+
+#[test]
+fn prepare_required_admission_only_invalidates_a_stale_preparation() -> Result<()> {
+    for change in ["pin", "prior", "none"] {
+        let f = Fixture::new("example")?;
+        let c = Candidate::new(&f)?;
+        let next = vcs::rev(&f.source, "next")?;
+        let sibling = "refs/land-queue/candidates/sibling";
+        vcs::git(&f.source, &["update-ref", sibling, &next])?;
+        let first = f.engine.prepare(Prepare {
+            repo: f.name.clone(),
+            candidate: next,
+            base: c.base.clone(),
+            candidate_ref: sibling.into(),
+            request_key: Some("first".into()),
+            speculative: true,
+        })?;
+        let job = f.engine.claim(&f.name)?.unwrap();
+        assert_eq!(first["job_id"], job.job_id);
+        f.engine.run_job(&job, |id| {
+            let expected = if change == "prior" {
+                f.engine.submit(f.query("main")?, true)?.job_id
+            } else {
+                if change == "pin" {
+                    vcs::git(&f.source, &["update-ref", sibling, &c.sha])?;
+                }
+                c.prepare(&f, "required")?.0["job_id"].as_u64().unwrap()
+            };
+            let ledger = Ledger::read(&f.data)?;
+            let current = &ledger.jobs[(id - 1) as usize];
+            assert_eq!(current.state, State::Running);
+            assert_eq!(current.stopping(), change != "none", "{change}");
+            assert_eq!(ledger.jobs[(expected - 1) as usize].state, State::Queued);
+            assert!(f.engine.claim(&f.name)?.is_none());
+            run_gate(&f.data.join("jobs").join(id.to_string()))
+        })?;
+        let stale = change != "none";
+        let current = inspect(&f, "prepare-status", job.job_id, "first")?.0;
+        assert_eq!(
+            current["stage"],
+            if stale { "superseded" } else { "passed" }
+        );
+        assert_eq!(f.engine.path(&job).exists(), !stale);
+        let next = f.engine.claim(&f.name)?.unwrap();
+        assert_eq!(next.job_id, job.job_id + 1);
+        execute_job(&f, &next)?;
+        assert_eq!(
+            f.engine.read_receipt(&next)?.payload.verdict,
+            Verdict::Passed
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn prepare_stop_retries_until_exit_without_early_cleanup_or_receipt() -> Result<()> {
+    use std::{cell::Cell, sync::mpsc, time::Duration};
+
+    let f = Fixture::new("example")?;
+    let c = Candidate::new(&f)?;
+    c.prepare(&f, "slow")?;
+    let job = f.engine.claim(&f.name)?.unwrap();
+    let attempts = Cell::new(0);
+    let (stop, exit) = mpsc::channel();
+    let dir = f.data.join("jobs").join(job.job_id.to_string());
+    let completed = std::sync::OnceLock::new();
+    f.engine.run_job(&job, |_| {
+        let fixture = &f;
+        let gate = &dir;
+        let observed = &completed;
+        f.engine.supervise_preparation(
+            &job,
+            move |id| {
+                c.move_main(fixture)?;
+                fixture.advance()?;
+                fixture.advance()?;
+                exit.recv_timeout(Duration::from_secs(5))?;
+                assert!(runner::has_scratch(&fixture.data, id)?);
+                run_gate(gate)?;
+                observed.set(id).unwrap();
+                Ok(())
+            },
+            |id| {
+                assert_eq!(id, job.job_id);
+                let persisted = Ledger::read(&f.data)?;
+                assert!(persisted.jobs[(id - 1) as usize].stopping());
+                assert_eq!(persisted.landings.len(), 2);
+                assert_eq!(persisted.jobs.len(), 3);
+                assert!(f.engine.claim(&f.name)?.is_none());
+                let staged: runner::Request = read_json(&dir.join("request.json"))?;
+                assert!(gc::acquire(&staged.target).is_err());
+                assert!(runner::has_scratch(&f.data, id)?);
+                assert!(!f.engine.path(&job).exists());
+                attempts.set(attempts.get() + 1);
+                match attempts.get() {
+                    1 => return Err(anyhow!("activation not visible yet")),
+                    2 => (),
+                    _ => {
+                        let _ = stop.send(());
+                    }
+                }
+                Ok(())
+            },
+        )
+    })?;
+    assert!(attempts.get() >= 3);
+    assert_eq!(completed.get(), Some(&job.job_id));
+    assert!(!runner::has_scratch(&f.data, job.job_id)?);
+    assert!(!f.engine.path(&job).exists());
+    let stale = inspect(&f, "prepare-status", job.job_id, "slow")?.0;
+    assert_eq!(stale["stage"], "superseded");
+    assert_eq!(stale["outcome"], "invalidated");
+    let ordinary = f.engine.claim(&f.name)?.unwrap();
+    assert!(ordinary.candidate().is_none());
+    assert_eq!(ordinary.job_id, job.job_id + 1);
+    execute_job(&f, &ordinary)?;
+    f.advance()?;
+    assert!(f.engine.claim(&f.name)?.is_none());
+    assert_eq!(
+        f.engine.read_receipt(&ordinary)?.payload.verdict,
+        Verdict::Passed
+    );
+    Ok(())
+}
+
+#[test]
+fn prepare_stop_never_signals_unverified_or_unlaunched_work() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let c = Candidate::new(&f)?;
+    c.prepare(&f, "guard")?;
+    let job = f.engine.claim(&f.name)?.unwrap();
+    let path = f
+        .data
+        .join("jobs")
+        .join(job.job_id.to_string())
+        .join("request.json");
+    f.engine.run_job(&job, |id| {
+        let no_start = |_| panic!("unverified worker started");
+        let no_stop = |_| panic!("unverified worker stopped");
+        let mut wrong = job.clone();
+        wrong.identity.revision.repo = "other".into();
+        assert!(f
+            .engine
+            .supervise_preparation(&wrong, no_start, no_stop)
+            .is_err());
+        let request: runner::Request = read_json(&path)?;
+        for mismatch in ["repo", "job", "attempt", "prior", "marker", "permission"] {
+            let mut changed = request.clone();
+            match mismatch {
+                "repo" => changed.identity.revision.repo = "other".into(),
+                "job" => changed.job_id += 1,
+                "attempt" => changed.identity.attempt += 1,
+                "prior" => changed.prior.job_id = None,
+                "marker" => changed.preparing = false,
+                _ => (),
+            }
+            let mode = if mismatch == "permission" {
+                0o644
+            } else {
+                0o444
+            };
+            atomic(&path, &serde_json::to_vec(&changed)?, mode)?;
+            assert!(
+                f.engine
+                    .supervise_preparation(&job, no_start, no_stop)
+                    .is_err(),
+                "{mismatch}"
+            );
+        }
+        atomic(&path, &serde_json::to_vec(&request)?, 0o444)?;
+        let (reply, acknowledged) = inspect(&f, "prepare-cancel", id, "guard")?;
+        assert!(!acknowledged);
+        assert_eq!(reply["stage"], "stopping");
+        assert!(f
+            .engine
+            .supervise_preparation(&job, no_start, no_stop)
+            .is_err());
+        assert!(runner::has_scratch(&f.data, id)?);
+        Ok(())
+    })?;
+    assert!(!runner::has_scratch(&f.data, job.job_id)?);
+    assert!(!f.engine.path(&job).exists());
+    let (reply, ack) = inspect(&f, "prepare-cancel", job.job_id, "guard")?;
+    assert!(ack);
+    assert_eq!(reply["stage"], "cancelled");
+    Ok(())
+}
+
+#[test]
+fn prepare_recovery_requires_a_verified_stop_or_confirmed_idle_unit() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let c = Candidate::new(&f)?;
+    c.prepare(&f, "interrupted")?;
+    let job = f.engine.claim(&f.name)?.unwrap();
+    let no_signal = |_| panic!("stopped an unverified job");
+    let no_probe = |_| panic!("accepted an idle probe instead of a verified stop");
+    let idle = |id| {
+        assert_eq!(id, job.job_id);
+        Ok(())
+    };
+    f.engine.quiesce_interrupted(&job, no_signal, idle)?;
+    f.engine.run_job(&job, |id| {
+        let stopped = std::cell::Cell::new(None);
+        f.engine.quiesce_interrupted(
+            &job,
+            |target| {
+                stopped.set(Some(target));
+                Ok(())
+            },
+            no_probe,
+        )?;
+        assert_eq!(stopped.get(), Some(id));
+        assert!(f
+            .engine
+            .quiesce_interrupted(&job, |_| Err(anyhow!("busy")), no_probe)
+            .is_err());
+        let request = f
+            .data
+            .join("jobs")
+            .join(id.to_string())
+            .join("request.json");
+        atomic(&request, b"{}", 0o444)?;
+        assert!(f
+            .engine
+            .quiesce_interrupted(&job, no_signal, |_| Err(anyhow!("unknown")))
+            .is_err());
+        assert!(runner::has_scratch(&f.data, id)?);
+        f.engine.quiesce_interrupted(&job, no_signal, idle)?;
+        inspect(&f, "prepare-cancel", id, "interrupted")?;
+        Err(anyhow!("stopped"))
+    })?;
+    assert!(!f.engine.path(&job).exists());
+    Ok(())
+}
+
+#[test]
+fn prepare_bootstrap_changes_the_prior_even_at_the_same_base() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let base = vcs::rev(&f.source, MAIN)?;
+    let sha = vcs::rev(&f.source, "topic")?;
+    vcs::git(&f.source, &["update-ref", PIN, &sha])?;
+    Candidate { base, sha }.prepare(&f, "before-bootstrap")?;
+    let job = f.engine.claim(&f.name)?.unwrap();
+    f.engine.run_job(&job, |id| {
+        f.bootstrap()?;
+        let persisted = Ledger::read(&f.data)?;
+        assert!(persisted.jobs[(id - 1) as usize].stopping());
+        assert!(f.engine.claim(&f.name)?.is_none());
+        run_gate(&f.data.join("jobs").join(id.to_string()))
+    })?;
+    assert!(!f.engine.path(&job).exists());
+    let bootstrap = f.engine.claim(&f.name)?.unwrap();
+    assert!(bootstrap.candidate().is_none());
+    execute_job(&f, &bootstrap)?;
+    assert_eq!(
+        f.engine.read_receipt(&bootstrap)?.payload.verdict,
+        Verdict::Passed
+    );
+    Ok(())
+}

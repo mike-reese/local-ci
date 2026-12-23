@@ -579,10 +579,7 @@ impl Engine {
                 continue;
             }
             if self.owner.is_some() {
-                let status = std::process::Command::new("/usr/bin/systemctl")
-                    .args(["stop", &runner::unit(job.job_id)])
-                    .status()?;
-                ensure!(status.success(), "cannot stop interrupted CI job");
+                self.quiesce_interrupted(&job, runner::stop, runner::require_idle)?;
             }
             runner::cleanup(&self.data, job.job_id)?;
             if job.state == State::Superseded {
@@ -850,11 +847,11 @@ impl Engine {
                 let r = &other.identity.revision;
                 if other.candidate().is_some()
                     && r.repo == repo
-                    && r.prior_sha != after
+                    && (r.prior_sha != after || publication == Publication::Bootstrap)
                     && !other.stopping()
                     && (other.state.active() || other.state == State::Passed)
                 {
-                    other.invalidate("landing changed the preparation base");
+                    other.invalidate("landing changed the preparation base or prior job");
                 }
             }
             let entry = Landing {
@@ -951,7 +948,7 @@ impl Engine {
                 "missing target directory"
             );
         }
-        self.ready.notify_all();
+        self.wake_queue(&job);
         Ok(job)
     }
 
@@ -1313,7 +1310,13 @@ impl Engine {
                     .unwrap(),
             );
             if let Some(job) = self.claim(repo)? {
-                self.run_job(&job, runner::launch)?;
+                self.run_job(&job, |id| {
+                    if job.candidate().is_some() {
+                        self.supervise_preparation(&job, runner::launch, runner::stop)
+                    } else {
+                        runner::launch(id)
+                    }
+                })?;
             }
         }
     }

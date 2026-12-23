@@ -878,6 +878,25 @@ pub fn launch(job: u64) -> Result<()> {
     success(Command::new("/usr/bin/systemctl").args(["start", "--wait", &unit(job)]))
 }
 
+pub fn stop(job: u64) -> Result<()> {
+    success(Command::new("/usr/bin/systemctl").args(["stop", &unit(job)]))
+}
+
+pub fn require_idle(job: u64) -> Result<()> {
+    let response = Command::new("/usr/bin/systemctl")
+        .args(["show", "--all", "--property=ActiveState,Job", &unit(job)])
+        .output()?;
+    let status = std::str::from_utf8(&response.stdout)?;
+    ensure!(
+        response.status.success()
+            && status.lines().any(|line| line == "ActiveState=inactive")
+            && status.lines().any(|line| matches!(line, "Job=" | "Job=0")),
+        "cannot confirm worker {} is idle",
+        unit(job)
+    );
+    Ok(())
+}
+
 pub fn seal(
     data: &Path,
     job: u64,

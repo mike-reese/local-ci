@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize, clap::Args)]
@@ -413,8 +414,139 @@ impl Engine {
             }
         }
         let job = self.mutate(|ledger| ledger.enqueue(&self.data, revision, None, Some(prep)))?;
-        self.ready.notify_all();
+        self.wake_queue(&job);
         Ok(job.view(false))
+    }
+
+    pub(super) fn wake_queue(&self, admitted: &Job) {
+        if admitted.state == State::Queued && !admitted.candidate().is_some_and(|m| m.speculative) {
+            let running = self
+                .ledger
+                .lock()
+                .unwrap()
+                .jobs
+                .iter()
+                .find(|other| {
+                    other.identity.revision.repo == admitted.identity.revision.repo
+                        && other.state == State::Running
+                        && other.candidate().is_some()
+                        && !other.stopping()
+                })
+                .cloned();
+            if let Some(job) = running {
+                if let Err(error) = self.inspect_candidate(job) {
+                    eprintln!("cannot recheck running preparation: {error:#}");
+                }
+            }
+        }
+        self.ready.notify_all();
+    }
+
+    fn stop_requested(&self, job: &Job) -> Result<bool> {
+        let state = self.ledger.lock().unwrap();
+        let current = state.exact(&job.identity.revision.repo, job.job_id)?;
+        ensure!(
+            current.state == State::Running
+                && current.identity == job.identity
+                && current.candidate().is_some()
+                && job.candidate().is_some(),
+            "preparation changed while running"
+        );
+        Ok(current.stopping())
+    }
+
+    fn verify_staged_preparation(&self, job: &Job) -> Result<()> {
+        let dir = self.data.join("jobs").join(job.job_id.to_string());
+        let path = dir.join("request.json");
+        let parent = dir.symlink_metadata()?;
+        let file = path.symlink_metadata()?;
+        let owner = rustix::process::geteuid().as_raw();
+        ensure!(
+            parent.is_dir()
+                && parent.uid() == owner
+                && parent.mode() & 0o022 == 0
+                && file.is_file()
+                && file.uid() == owner
+                && file.mode() & 0o777 == 0o444
+                && file.nlink() == 1,
+            "untrusted worker request"
+        );
+        let staged: runner::Request = read_json(&path)?;
+        ensure!(
+            staged.preparing
+                && staged.job_id == job.job_id
+                && staged.identity == job.identity
+                && staged.prior == job.prior(self),
+            "worker request does not match running preparation"
+        );
+        Ok(())
+    }
+
+    pub(super) fn quiesce_interrupted(
+        &self,
+        job: &Job,
+        stop: impl FnOnce(u64) -> Result<()>,
+        require_idle: impl FnOnce(u64) -> Result<()>,
+    ) -> Result<()> {
+        if job.candidate().is_some() {
+            if let Err(error) = self.verify_staged_preparation(job) {
+                // A crash before staging can leave a claim without a request.
+                return require_idle(job.job_id).with_context(|| {
+                    format!(
+                        "cannot safely recover preparation {}: {error:#}",
+                        job.job_id
+                    )
+                });
+            }
+        }
+        stop(job.job_id).context("cannot stop interrupted CI job")
+    }
+
+    pub(super) fn supervise_preparation(
+        &self,
+        job: &Job,
+        start: impl FnOnce(u64) -> Result<()> + Send,
+        stop: impl Fn(u64) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            !self.stop_requested(job)?,
+            "preparation stopped before launch"
+        );
+        self.verify_staged_preparation(job)?;
+        // Only the scheduler that launched this exact attempt can stop it. Even
+        // an error must join start --wait before releasing the lease or scratch.
+        std::thread::scope(|scope| {
+            let (send, exit) = sync_channel(1);
+            let id = job.job_id;
+            scope.spawn(move || {
+                let _ = send.send(start(id));
+            });
+            let mut delay = Duration::from_millis(100);
+            loop {
+                match exit.recv_timeout(delay) {
+                    Ok(result) => return result,
+                    Err(RecvTimeoutError::Disconnected) => anyhow::bail!("worker waiter exited"),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                if self.stop_requested(job)? {
+                    if let Err(error) = self.verify_staged_preparation(job) {
+                        eprintln!(
+                            "waiting for preparation {id} to exit without a signal: {error:#}"
+                        );
+                        return Err(error);
+                    }
+                    if let Ok(result) = exit.try_recv() {
+                        return result;
+                    }
+                    if let Err(error) = stop(id) {
+                        eprintln!("could not stop preparation {id}: {error:#}");
+                    }
+                    // A stop can beat unit activation. Only the launcher returning
+                    // proves completion, so retry a missed stop with bounded backoff.
+                    delay = (delay * 2).min(Duration::from_secs(2));
+                }
+            }
+        })
     }
 
     fn same_prior(&self, job: &Job) -> bool {
@@ -532,10 +664,6 @@ impl Engine {
         })?;
         drop(guard);
         if job.stopping() && self.owner.is_some() {
-            let status = std::process::Command::new("/usr/bin/systemctl")
-                .args(["stop", &runner::unit(job.job_id)])
-                .status()?;
-            ensure!(status.success(), "worker stop failed");
             let (ledger, _) = self
                 .ready
                 .wait_timeout_while(self.ledger.lock().unwrap(), Duration::from_secs(5), |s| {

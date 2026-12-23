@@ -1,6 +1,6 @@
 ---------------------------- MODULE LocalCi ----------------------------
-(* Formal state machine of local-ci (V-01..V-14).
-   Tagged-sum mode splits four orthogonal planes without Cartesian blowup:
+(* Formal state machine of local-ci (V-01..V-16).
+   Tagged-sum mode splits six orthogonal planes without Cartesian blowup:
      1. mode = "lifecycle": coordinator ledger, continuous landing journal,
         per-repo single-runner claim, restart reconciliation, immutable
         root-signed receipts, sealed artifacts, contiguous-chain smart gate,
@@ -16,7 +16,11 @@
      3. mode = "verification": a terminal result, signed evidence, a runner
         or policy update, then two admissions against one journal entry.
      4. mode = "preparation": one pinned job, acknowledgement loss, stop or
-        completion, then journal publication and retry after a restart. *)
+        completion, then journal publication and retry after a restart.
+     5. mode = "preemption": a running preparation, competing admission,
+        worker activation, verified stop and retry, exit and cleanup.
+     6. mode = "recovery": restart with a missing, mismatched or verified
+        preparation request and a successful, failed or unknown stop. *)
 EXTENDS Naturals
 
 CONSTANT Broken
@@ -39,6 +43,9 @@ DeployRank(k) ==
 (* Neutral zero values for the inactive mode keep state space compact. *)
 EmptyLifecycle ==
     [preparing |-> FALSE,
+     worker |-> [phase |-> 0, cause |-> "none", request |-> "none", window |-> "none",
+                 stopping |-> FALSE, launched |-> FALSE, live |-> FALSE, stops |-> 0,
+                 lease |-> FALSE, scratch |-> FALSE, claims |-> 0, passed |-> FALSE],
      prep |-> [phase |-> 0, jobs |-> 0, starts |-> 0, state |-> "none",
                landed |-> FALSE, receipts |-> 0, ack |-> 0, fault |-> "none"],
      contract |-> [phase |-> 0, terminal |-> "none", change |-> "none",
@@ -465,12 +472,110 @@ PrepRepeatLanding ==
 
 PrepDone == mode = "preparation" /\ P.phase = 6 /\ UNCHANGED vars
 
+(* One staged preparation with an independent owner and worker lifetime.
+   stop is a request, never proof of exit. The first attempt may lose the
+   activation race or fail. A later attempt rechecks the immutable request. *)
+W == lc.worker
+Causes == {"landing", "bootstrap", "pin", "prior", "status", "cancel", "valid", "other"}
+Windows == {"before", "active", "activation", "failure", "exited"}
+Requests == {"exact", "foreign", "untrusted", "changed"}
+
+WorkerAdmission(cause, window, request) ==
+    /\ mode = "preemption"
+    /\ W.phase = 0
+    /\ LET stop == (cause = "landing" /\ Broken # "V-15a")
+                 \/ (cause = "bootstrap" /\ Broken # "V-15v")
+                 \/ (cause = "pin" /\ Broken # "V-15b")
+                 \/ (cause = "prior" /\ Broken # "V-15c")
+                 \/ (cause = "status" /\ Broken # "V-15d")
+                 \/ (cause = "cancel" /\ Broken # "V-15e")
+                 \/ (cause = "valid" /\ Broken = "V-15f")
+                 \/ (cause = "other" /\ Broken = "V-15g")
+           launch == window # "before" \/ ~stop \/ Broken = "V-15h"
+       IN lc' = [lc EXCEPT !.worker.phase = 1, !.worker.cause = cause,
+           !.worker.window = window, !.worker.request = request,
+           !.worker.stopping = stop, !.worker.launched = launch,
+           !.worker.live = launch /\ window # "exited",
+           !.worker.scratch = TRUE, !.worker.lease = TRUE]
+    /\ UNCHANGED <<mode, sb>>
+
+WorkerSignal ==
+    /\ mode = "preemption"
+    /\ W.phase = 1
+    /\ LET trusted == W.request \in {"exact", "changed"}
+                    \/ (W.request = "foreign" /\ Broken = "V-15i")
+                    \/ (W.request = "untrusted" /\ Broken = "V-15j")
+           signal == W.stopping /\ W.live /\ trusted /\ Broken # "V-15k"
+       IN lc' = [lc EXCEPT !.worker.phase = 2,
+           !.worker.stops = IF signal THEN 1 ELSE 0,
+           !.worker.scratch = ~(signal /\ Broken = "V-15l"),
+           !.worker.lease = ~(signal /\ Broken = "V-15m"),
+           !.worker.claims = IF signal /\ Broken = "V-15n" THEN 1 ELSE 0]
+    /\ UNCHANGED <<mode, sb>>
+
+WorkerRetry ==
+    /\ mode = "preemption"
+    /\ W.phase = 2
+    /\ LET missed == (W.window = "activation" /\ Broken # "V-15o")
+                   \/ (W.window = "failure" /\ Broken # "V-15p")
+           retry == W.stops = 1 /\ missed /\ (W.request = "exact" \/ Broken = "V-15q")
+       IN lc' = [lc EXCEPT !.worker.phase = 3,
+           !.worker.stops = IF retry THEN 2 ELSE W.stops]
+    /\ UNCHANGED <<mode, sb>>
+
+WorkerJoin ==
+    /\ mode = "preemption"
+    /\ W.phase = 3
+    /\ lc' = [lc EXCEPT !.worker.phase = 4, !.worker.live = FALSE]
+    /\ UNCHANGED <<mode, sb>>
+
+WorkerCleanup ==
+    /\ mode = "preemption"
+    /\ W.phase = 4
+    /\ lc' = [lc EXCEPT !.worker.phase = 5, !.worker.scratch = FALSE, !.worker.lease = FALSE]
+    /\ UNCHANGED <<mode, sb>>
+
+(* Even if the worker raced to success, the persisted stop wins. *)
+WorkerFinish ==
+    /\ mode = "preemption"
+    /\ W.phase = 5
+    /\ LET queued == W.cause \in {"landing", "bootstrap", "pin", "prior", "valid"}
+       IN lc' = [lc EXCEPT !.worker.phase = 6,
+           !.worker.passed = IF W.stopping THEN Broken = "V-15r" ELSE Broken # "V-15s",
+           !.worker.claims = IF ~queued \/ Broken = "V-15t" THEN 0 ELSE IF Broken = "V-15u" THEN 2 ELSE 1]
+    /\ UNCHANGED <<mode, sb>>
+
+WorkerDone == mode = "preemption" /\ W.phase = 6 /\ UNCHANGED vars
+
+(* Interrupted preparations may have been claimed before any request
+   was staged. Unknown ownership never authorizes a stop. *)
+WorkerRecovery(request, result) ==
+    /\ mode = "recovery"
+    /\ W.phase = 0
+    /\ (request = "exact") = (result \in {"stopped", "failed"})
+    /\ LET signal == (request = "exact" /\ Broken # "V-16a")
+                  \/ (request = "foreign" /\ Broken = "V-16b")
+                  \/ (request = "missing" /\ Broken = "V-16c")
+           idle == (result = "idle" /\ Broken # "V-16d")
+                \/ (result = "active" /\ Broken = "V-16e")
+                \/ (result = "queued" /\ Broken = "V-16f")
+                \/ (result = "unknown" /\ Broken = "V-16g")
+           safe == IF signal THEN result = "stopped" \/ Broken = "V-16h" ELSE idle
+       IN lc' = [lc EXCEPT !.worker.phase = 1, !.worker.request = request,
+                          !.worker.window = result,
+                          !.worker.stops = IF signal THEN 1 ELSE 0,
+                          !.worker.scratch = ~safe /\ Broken # "V-16i",
+                          !.worker.lease = ~safe /\ Broken # "V-16j"]
+    /\ UNCHANGED <<mode, sb>>
+
+RecoveryDone == mode = "recovery" /\ W.phase = 1 /\ UNCHANGED vars
+
 (* =====================================================================
    INIT & NEXT
    ===================================================================== *)
 
 Init ==
-    /\ mode \in {"lifecycle", "sandbox", "verification", "preparation"}
+    /\ mode \in {"lifecycle", "sandbox", "verification", "preparation", "preemption", "recovery"}
     /\ lc = EmptyLifecycle
     /\ sb = EmptySandbox
 
@@ -503,11 +608,22 @@ Next ==
     \/ \E fault \in PrepFaults : PrepLand(fault)
     \/ PrepRepeatLanding
     \/ PrepDone
+    \/ \E cause \in Causes, window \in Windows, request \in Requests :
+         WorkerAdmission(cause, window, request)
+    \/ WorkerSignal
+    \/ WorkerRetry
+    \/ WorkerJoin
+    \/ WorkerCleanup
+    \/ WorkerFinish
+    \/ WorkerDone
+    \/ \E request \in {"exact", "foreign", "missing"}, result \in {"idle", "active", "queued", "unknown", "stopped", "failed"} :
+         WorkerRecovery(request, result)
+    \/ RecoveryDone
 
 Spec == Init /\ [][Next]_vars
 
 (* =====================================================================
-   SAFETY INVARIANTS (V-01..V-14)
+   SAFETY INVARIANTS (V-01..V-16)
    ===================================================================== *)
 
 (* V-01: At most one Running job per repository (engine.rs::claim). *)
@@ -641,5 +757,34 @@ V13_ExactPreparationPromotion ==
 V14_StagingPreparationMarker ==
     /\ (mode = "lifecycle" => ~lc.preparing)
     /\ (mode = "preparation" => lc.preparing = (P.starts > 0))
+
+(* V-15: record_landing, wake_queue, supervise_preparation, finish_verified.
+   The signal is specific to the active job, even when a request changes
+   between attempts. The scoped launcher owns both scratch and the lease. *)
+V15_OnlyStopVerifiedStalePreparations ==
+    mode = "preemption" /\ W.phase > 0 =>
+        LET stale == W.cause \in {"landing", "bootstrap", "pin", "prior", "status", "cancel"}
+            expected == stale /\ W.window \in {"active", "activation", "failure"}
+                              /\ W.request \in {"exact", "changed"}
+            repeat == W.phase >= 3 /\ W.window \in {"activation", "failure"} /\ W.request = "exact"
+            advance == W.phase = 6 /\ W.cause \in {"landing", "bootstrap", "pin", "prior", "valid"}
+        IN /\ W.stopping = stale
+           /\ W.launched = ~(stale /\ W.window = "before")
+           /\ W.stops = (IF ~expected \/ W.phase = 1 THEN 0 ELSE IF repeat THEN 2 ELSE 1)
+           /\ (W.live => W.scratch /\ W.lease /\ W.claims = 0)
+           /\ W.scratch = (W.phase < 5)
+           /\ W.lease = (W.phase < 5)
+           /\ W.passed = (W.phase = 6 /\ ~stale)
+           /\ W.claims = (IF advance THEN 1 ELSE 0)
+
+(* V-16: reconcile and quiesce_interrupted cannot signal an unidentified
+   job or clean up before a successful stop or confirmed idle unit. *)
+V16_InterruptedPreparationRecovery ==
+    mode = "recovery" /\ W.phase = 1 =>
+        LET verified == W.request = "exact"
+            blocked == IF verified THEN W.window = "failed" ELSE W.window # "idle"
+        IN /\ W.stops = (IF verified THEN 1 ELSE 0)
+           /\ W.scratch = blocked
+           /\ W.lease = blocked
 
 ========================================================================

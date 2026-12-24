@@ -66,8 +66,10 @@ impl Verification {
                     return false;
                 };
                 let ok_kind = if dir { meta.is_dir() } else { meta.is_file() };
-                // Inside bwrap --unshare-user, host uid 0 (/usr/*) maps to overflowuid 65534.
-                let ok_uid = meta.uid() == 0 || meta.uid() == 65534;
+                // Inside bwrap --unshare-user, host uid 0 (/usr/*) maps to overflowuid 65534,
+                // and synthetic rootfs "/" is owned by the unprivileged caller (expected_uid).
+                let ok_uid =
+                    meta.uid() == 0 || meta.uid() == 65534 || (dir && meta.uid() == expected_uid);
                 ok_kind && ok_uid && meta.mode() & 0o022 == 0
             };
             let is_trusted_usr = self.compiler.starts_with("/usr")

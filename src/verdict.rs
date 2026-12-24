@@ -61,13 +61,22 @@ impl Verification {
             root_owned(&self.compiler, false)?;
         } else {
             let expected_uid = rustix::process::geteuid().as_raw();
+            let usr_safe_entry = |path: &Path, dir: bool| -> bool {
+                let Ok(meta) = path.symlink_metadata() else {
+                    return false;
+                };
+                let ok_kind = if dir { meta.is_dir() } else { meta.is_file() };
+                // Inside bwrap --unshare-user, host uid 0 (/usr/*) maps to overflowuid 65534.
+                let ok_uid = meta.uid() == 0 || meta.uid() == 65534;
+                ok_kind && ok_uid && meta.mode() & 0o022 == 0
+            };
             let is_trusted_usr = self.compiler.starts_with("/usr")
-                && root_owned(&self.compiler, false).is_ok()
+                && usr_safe_entry(&self.compiler, false)
                 && self
                     .compiler
                     .ancestors()
                     .skip(1)
-                    .all(|parent| root_owned(parent, true).is_ok());
+                    .all(|parent| usr_safe_entry(parent, true));
             if !is_trusted_usr {
                 trusted_owned(&self.compiler, false, expected_uid)?;
             }

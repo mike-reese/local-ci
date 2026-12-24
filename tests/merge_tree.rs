@@ -448,3 +448,123 @@ fn an_old_common_ancestor_cannot_override_a_newer_base() {
     );
     assert_eq!(f.run(1, &[])["reason"], "base is not the unique merge base");
 }
+
+#[test]
+fn auto_discovered_mergiraf_resolves_rust_and_typescript_conflicts_only() {
+    // Adjacent additions to a Rust struct/enum/impl trigger a textual conflict in Tier 0a
+    // (`git merge-tree --write-tree`), and auto-discovered `/usr/bin/mergiraf` resolves it in Tier 0b.
+    assert!(
+        Path::new("/usr/bin/mergiraf").is_file(),
+        "expected /usr/bin/mergiraf on host"
+    );
+    let f = Fixture::new(|repo, side| {
+        let rs = match side {
+            "base" => "pub struct Config {\n    pub alpha: u32,\n}\n",
+            "ours" => "pub struct Config {\n    pub alpha: u32,\n    pub beta: u32,\n}\n",
+            _ => "pub struct Config {\n    pub alpha: u32,\n    pub gamma: u32,\n}\n",
+        };
+        let ts = match side {
+            "base" => "export interface Item {\n  id: string;\n}\n",
+            "ours" => "export interface Item {\n  id: string;\n  left: number;\n}\n",
+            _ => "export interface Item {\n  id: string;\n  right: boolean;\n}\n",
+        };
+        put(&repo.join("src/lib.rs"), rs);
+        put(&repo.join("web/item.ts"), ts);
+        put(&repo.join(format!("clean/{side}.txt")), side);
+    });
+
+    // Zero --drivers passed: /usr/bin/mergiraf is auto-discovered for .rs and .ts.
+    let result = f.run(0, &[]);
+    assert_eq!(result["route"], "driver");
+    assert_eq!(result["paths"], json!(["src/lib.rs", "web/item.ts"]));
+    assert_eq!(result["conflicts"].as_array().unwrap().len(), 2);
+    let tree = result["tree"].as_str().unwrap();
+    let merged_rs = git(&f.repo, &["show", &format!("{tree}:src/lib.rs")]);
+    assert!(merged_rs.contains("pub alpha: u32"), "{merged_rs}");
+    assert!(merged_rs.contains("pub beta: u32"), "{merged_rs}");
+    assert!(merged_rs.contains("pub gamma: u32"), "{merged_rs}");
+    let merged_ts = git(&f.repo, &["show", &format!("{tree}:web/item.ts")]);
+    assert!(merged_ts.contains("id: string"), "{merged_ts}");
+    assert!(merged_ts.contains("left: number"), "{merged_ts}");
+    assert!(merged_ts.contains("right: boolean"), "{merged_ts}");
+    assert_eq!(
+        git(&f.repo, &["show", &format!("{tree}:clean/ours.txt")]),
+        "ours"
+    );
+    assert_eq!(
+        git(&f.repo, &["show", &format!("{tree}:clean/theirs.txt")]),
+        "theirs"
+    );
+}
+
+#[test]
+fn builtin_non_commutative_exclusions_fail_closed_without_policy() {
+    for path in [
+        "migrations/001.sql",
+        "notes/README.md",
+        "data/metrics.tsv",
+        "adapters/schema/tables.rs",
+        "data/schema/model.ts",
+        "adapters/http/routes_api.blood",
+    ] {
+        let f = Fixture::new(|repo, side| {
+            let body = match side {
+                "base" => "pub struct S {\n    a: u32,\n}\n",
+                "ours" => "pub struct S {\n    a: u32,\n    b: u32,\n}\n",
+                _ => "pub struct S {\n    a: u32,\n    c: u32,\n}\n",
+            };
+            put(&repo.join(path), body);
+        });
+        let result = f.run(1, &[]);
+        assert_eq!(result["route"], "neutral", "{path}");
+        assert_eq!(result["paths"], json!([path]), "{path}");
+        assert_eq!(result["conflicts"].as_array().unwrap().len(), 1, "{path}");
+        assert!(
+            result["reason"]
+                .as_str()
+                .unwrap()
+                .contains("excluded conflict"),
+            "{path}: {result}"
+        );
+    }
+}
+
+#[test]
+fn custom_blood_merge_driver_argv_hook_invokes_and_reassembles_tree() {
+    let f = Fixture::new(|repo, side| {
+        let body = match side {
+            "base" => "namespace demo\nfn base() -> i32 { 0 }\n",
+            "ours" => "namespace demo\nfn base() -> i32 { 0 }\nfn ours() -> i32 { 1 }\n",
+            _ => "namespace demo\nfn base() -> i32 { 0 }\nfn theirs() -> i32 { 2 }\n",
+        };
+        put(&repo.join("domains/demo/mod.blood"), body);
+    });
+    let tool = f.root.path().join("blood-merge");
+    program(
+        &tool,
+        r#"
+# Verify argv extra flag + repo-relative path + base/ours/theirs paths
+test "$1" = "--mode=decl" || exit 2
+test "$2" = "domains/demo/mod.blood" || exit 2
+test "$#" = 5 || exit 2
+cat "$4"
+tail -n 1 "$5"
+"#,
+    );
+    let policy = f.root.path().join("local-ci.toml");
+    put(
+        &policy,
+        &format!("[merge.driver.blood]\nargv = [{tool:?}, \"--mode=decl\"]\n"),
+    );
+    let result = f.run(0, &["--drivers", policy.to_str().unwrap()]);
+    assert_eq!(result["route"], "driver");
+    assert_eq!(result["paths"], json!(["domains/demo/mod.blood"]));
+    let tree = result["tree"].as_str().unwrap();
+    let merged = git(
+        &f.repo,
+        &["show", &format!("{tree}:domains/demo/mod.blood")],
+    );
+    assert!(merged.contains("fn base() -> i32 { 0 }"), "{merged}");
+    assert!(merged.contains("fn ours() -> i32 { 1 }"), "{merged}");
+    assert!(merged.contains("fn theirs() -> i32 { 2 }"), "{merged}");
+}

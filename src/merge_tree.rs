@@ -1,4 +1,4 @@
-use crate::config::safe_rel_path;
+use crate::config::{safe_rel_path, MergeConfig, DEFAULT_MERGE_EXCLUDES};
 use crate::receipt::lower_hex;
 use crate::vcs::{checked, git_bytes, git_command};
 use anyhow::{bail, ensure, Context, Result};
@@ -40,23 +40,10 @@ struct Move<'a> {
     to: &'a str,
 }
 
-#[derive(Deserialize)]
-struct Policy {
-    merge: Rules,
-}
-
 #[derive(Deserialize, Default)]
-#[serde(deny_unknown_fields, default)]
-struct Rules {
-    driver: BTreeMap<String, Driver>,
-    mergiraf: Option<PathBuf>,
-    exclude: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Driver {
-    command: PathBuf,
+#[serde(default)]
+struct Policy {
+    merge: MergeConfig,
 }
 
 #[derive(Default)]
@@ -249,7 +236,7 @@ impl MergeTree {
         intents.extend(moves("theirs", &self.theirs_move)?);
         let mut result = json!({
             "signed": false, "base": self.base, "ours": self.ours, "theirs": self.theirs,
-            "structural_move": intents, "paths": [], "policy_sha256": null,
+            "structural_move": intents, "paths": [], "conflicts": [], "policy_sha256": null,
             "route": "neutral", "tree": null, "reason": null
         });
         if !repo.unique_base(&self)? {
@@ -314,15 +301,33 @@ impl MergeTree {
 
     fn resolve(&self, repo: &Git, tree: &str, records: &str, result: &mut Value) -> Result<String> {
         let conflicts = parse_conflicts(records, repo.width)?;
-        let policy = self.drivers.as_ref().context("no trusted merge drivers")?;
-        let raw = fs::read_to_string(repo.trusted(policy)?)?;
-        result["policy_sha256"] = json!(hex::encode(Sha256::digest(raw.as_bytes())));
-        let rules = toml::from_str::<Policy>(&raw)
-            .context("invalid merge policy")?
-            .merge;
+        result["conflicts"] = json!(conflicts
+            .iter()
+            .map(|(path, st)| {
+                json!({
+                    "path": path,
+                    "mode": st.mode,
+                    "base": st.blobs[0],
+                    "ours": st.blobs[1],
+                    "theirs": st.blobs[2],
+                })
+            })
+            .collect::<Vec<_>>());
+        let rules = match &self.drivers {
+            Some(policy) => {
+                let raw = fs::read_to_string(repo.trusted(policy)?)?;
+                result["policy_sha256"] = json!(hex::encode(Sha256::digest(raw.as_bytes())));
+                let parsed = toml::from_str::<Policy>(&raw)
+                    .context("invalid merge policy")?
+                    .merge;
+                parsed.validate()?;
+                parsed
+            }
+            None => MergeConfig::default(),
+        };
         let mut commands = BTreeMap::new();
         for &path in conflicts.keys() {
-            commands.insert(path, rules.command(repo, path)?);
+            commands.insert(path, build_driver_command(&rules, repo, path)?);
         }
 
         // Reject synthetic rename paths and stages that do not match the three input trees.
@@ -355,17 +360,15 @@ impl MergeTree {
             repo.input(&args, pairs.as_bytes())? == expected.as_bytes(),
             "conflict stages differ from input paths or modes"
         );
-        let mut updates = String::new();
+        let mut resolved_blobs: BTreeMap<&str, (&str, String)> = BTreeMap::new();
         for (path, mut command) in commands {
             let stages = &conflicts[path];
             let blob = run_driver(repo, &mut command, stages)?;
-            updates.push_str(&format!("{} {blob}\t{path}\0", stages.mode));
+            resolved_blobs.insert(path, (stages.mode, blob));
         }
 
-        // Use only the disposable bare index, starting from Git's clean edits.
-        checked(&mut repo.command(&["read-tree", tree]))?;
-        repo.input(&["update-index", "-z", "--index-info"], updates.as_bytes())?;
-        checked(&mut repo.command(&["write-tree"]))
+        // Reassemble resolved blobs purely via git ls-tree + git mktree (zero index touched).
+        reassemble_tree(repo, tree, &resolved_blobs)
     }
 }
 
@@ -406,47 +409,115 @@ fn parse_conflicts(records: &str, width: usize) -> Result<BTreeMap<&str, Stages<
     Ok(conflicts)
 }
 
-impl Rules {
-    fn command(&self, repo: &Git, path: &str) -> Result<Command> {
-        let ext = Path::new(path)
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        ensure!(
-            !matches!(ext.as_str(), "md" | "markdown" | "sql" | "tsv"),
-            "excluded conflict type"
-        );
-        for pattern in &self.exclude {
-            ensure!(!excluded(pattern, path)?, "excluded conflict path");
-        }
-        let mut command = if let Some(driver) = self.driver.get(&ext) {
-            let mut cmd = Command::new(repo.trusted(&driver.command)?);
-            cmd.arg(path);
-            cmd
-        } else {
-            ensure!(
-                matches!(
-                    ext.as_str(),
-                    "rs" | "ts" | "mts" | "cts" | "tsx" | "json" | "toml" | "py" | "sh" | "bash"
-                ),
-                "no driver for conflict type"
-            );
-            let binary = self
-                .mergiraf
-                .as_ref()
-                .context("no configured driver for conflict type")?;
-            let mut cmd = Command::new(repo.trusted(binary)?);
-            cmd.args([
-                "merge",
-                "--allow-parse-errors=false",
-                &format!("--path-name={path}"),
-            ]);
-            cmd
-        };
-        command.env_clear().env("PATH", "/usr/bin:/bin");
-        Ok(command)
+fn reassemble_tree(
+    repo: &Git,
+    base_tree: &str,
+    updates: &BTreeMap<&str, (&str, String)>,
+) -> Result<String> {
+    if updates.is_empty() {
+        return Ok(base_tree.to_owned());
     }
+    let mut direct: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    let mut nested: BTreeMap<&str, BTreeMap<&str, (&str, String)>> = BTreeMap::new();
+    for (&path, (mode, blob)) in updates {
+        if let Some((dir, rest)) = path.split_once('/') {
+            nested
+                .entry(dir)
+                .or_default()
+                .insert(rest, (*mode, blob.clone()));
+        } else {
+            direct.insert(path, (*mode, blob.as_str()));
+        }
+    }
+
+    let raw = repo.input(&["ls-tree", "-z", base_tree], &[])?;
+    let listing = std::str::from_utf8(&raw).context("non-UTF8 ls-tree output")?;
+    let mut entries: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    for record in listing.split_terminator('\0') {
+        let (header, name) = record.split_once('\t').context("invalid ls-tree entry")?;
+        let mut parts = header.split_whitespace();
+        let mode = parts.next().context("missing tree mode")?;
+        let kind = parts.next().context("missing tree kind")?;
+        let oid = parts.next().context("missing tree oid")?;
+        entries.insert(
+            name.to_owned(),
+            (mode.to_owned(), kind.to_owned(), oid.to_owned()),
+        );
+    }
+
+    for (name, (mode, blob)) in direct {
+        entries.insert(
+            name.to_owned(),
+            (mode.to_owned(), "blob".to_owned(), blob.to_owned()),
+        );
+    }
+    for (dir, sub_updates) in nested {
+        let sub_base = entries
+            .get(dir)
+            .filter(|(_, kind, _)| kind == "tree")
+            .map(|(_, _, oid)| oid.as_str())
+            .with_context(|| format!("missing subtree {dir} in merge-tree output"))?;
+        let new_sub = reassemble_tree(repo, sub_base, &sub_updates)?;
+        entries.insert(
+            dir.to_owned(),
+            ("040000".to_owned(), "tree".to_owned(), new_sub),
+        );
+    }
+
+    let mut mktree_input = String::new();
+    for (name, (mode, kind, oid)) in entries {
+        mktree_input.push_str(&format!("{mode} {kind} {oid}\t{name}\0"));
+    }
+    let out = repo.input(&["mktree", "-z"], mktree_input.as_bytes())?;
+    let tree_oid = String::from_utf8(out)?.trim_end().to_owned();
+    ensure!(lower_hex(&tree_oid, repo.width), "invalid mktree OID");
+    Ok(tree_oid)
+}
+
+fn build_driver_command(rules: &MergeConfig, repo: &Git, path: &str) -> Result<Command> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ensure!(
+        !matches!(ext.as_str(), "md" | "markdown" | "sql" | "tsv"),
+        "excluded conflict type"
+    );
+    for pattern in DEFAULT_MERGE_EXCLUDES
+        .iter()
+        .copied()
+        .chain(rules.exclude.iter().map(String::as_str))
+    {
+        ensure!(!excluded(pattern, path)?, "excluded conflict path");
+    }
+    let mut command = if let Some(driver) = rules.driver.get(&ext) {
+        let (program, extra_args) = driver.program_and_args()?;
+        let mut cmd = Command::new(repo.trusted(program)?);
+        cmd.args(extra_args);
+        cmd.arg(path);
+        cmd
+    } else {
+        ensure!(
+            matches!(
+                ext.as_str(),
+                "rs" | "ts" | "mts" | "cts" | "tsx" | "json" | "toml" | "py" | "sh" | "bash"
+            ),
+            "no driver for conflict type"
+        );
+        let binary = rules
+            .effective_mergiraf()
+            .context("no configured driver for conflict type")?;
+        let mut cmd = Command::new(repo.trusted(binary)?);
+        cmd.args([
+            "merge",
+            "--allow-parse-errors=false",
+            &format!("--path-name={path}"),
+        ]);
+        cmd
+    };
+    command.env_clear().env("PATH", "/usr/bin:/bin");
+    Ok(command)
 }
 
 fn excluded(pattern: &str, path: &str) -> Result<bool> {

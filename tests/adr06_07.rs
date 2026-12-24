@@ -82,6 +82,7 @@ fn make_registry(name: &str, repo_path: PathBuf, plane2: bool) -> Registry {
             on_worktree_create: vec![],
             on_landed: vec![],
             on_deployed: vec![],
+            merge: None,
         },
     );
     Registry {

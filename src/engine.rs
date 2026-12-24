@@ -6,8 +6,9 @@ use crate::config::{
 #[cfg(test)]
 use crate::config::{BIN, ETC};
 use crate::receipt::{
-    load_key_for_uid, load_legacy_pubkeys, load_pubkey_file, lower_hex, Identity, LegacyPubkey,
-    Receipt, Revision, Scope, Verdict, VerifiedWith,
+    load_key_for_uid, load_legacy_pubkeys, load_pubkey_file, lower_hex,
+    verify_plane2_authorization, Identity, LegacyPubkey, Plane2Authorization, Receipt, Revision,
+    Scope, Verdict, VerifiedWith,
 };
 use crate::{gc, runner, vcs, verdict};
 use anyhow::{ensure, Context, Result};
@@ -1636,6 +1637,265 @@ impl Engine {
     pub fn breaker_list(&self, repo: Option<&str>, active_only: bool) -> Result<Value> {
         let ro = self.store.open_readonly()?;
         crate::land::list_breakers_ro(Some(&ro), repo, active_only)
+    }
+
+    pub fn public_key(&self) -> &[u8] {
+        self.key.public_key().as_ref()
+    }
+
+    /// Cryptographic Plane 2 release verification: accepts ONLY a valid `verdict == passed`
+    /// Landed receipt OR an unexpired exact-SHA `V-04-BREAK-GLASS` exception.
+    pub fn verify_plane2_release(&self, repo: &str, sha: &str) -> Result<Plane2Authorization> {
+        self.verify_plane2_release_at(repo, sha, crate::config::now())
+    }
+
+    pub fn verify_plane2_release_at(
+        &self,
+        repo: &str,
+        sha: &str,
+        at_unix_secs: u64,
+    ) -> Result<Plane2Authorization> {
+        let repo_cfg = self.registry.repo(repo)?;
+        ensure!(lower_hex(sha, 40), "expected lowercase 40-char commit SHA");
+        let query = Selector {
+            repo: repo.to_owned(),
+            scope: Scope::Landed,
+            git_ref: MAIN.to_owned(),
+            sha: Some(sha.to_owned()),
+            prior_sha: None,
+        };
+        let landed_job = self
+            .ledger
+            .lock()
+            .unwrap()
+            .find(&query)
+            .filter(|j| j.state == State::Passed)
+            .cloned();
+        let landed_receipt = landed_job.as_ref().and_then(|job| {
+            self.read_receipt(job)
+                .ok()
+                .map(|r| (r, job.identity.clone()))
+        });
+        let require_artifacts = repo_cfg.requires_sealed_artifacts(Scope::Landed);
+        let bg_receipts = crate::break_glass::load_exception_receipts(&self.store, repo, sha)?;
+        let landed_ref = landed_receipt
+            .as_ref()
+            .map(|(r, id)| (r, id, require_artifacts));
+        verify_plane2_authorization(
+            repo,
+            sha,
+            self.key.public_key().as_ref(),
+            &self.legacy_pubkeys,
+            landed_ref,
+            &bg_receipts,
+            at_unix_secs,
+        )
+    }
+
+    /// Reconcile registered repositories' `.git/refs/heads/main` + `packed-refs`.
+    /// When `main` advances without a valid verified Landed receipt or unexpired exact-SHA
+    /// `V-04-BREAK-GLASS` exception, emits `unsigned_main_advance` on `local-ci.db`/push bus
+    /// AND automatically enqueues a Landed CI job for that tip.
+    pub fn reconcile_refs(&self, target_repo: Option<&str>) -> Result<Value> {
+        let repo_names: Vec<String> = match target_repo {
+            Some(raw) => {
+                let (name, _) = self.registry.resolve(raw)?;
+                vec![name.to_owned()]
+            }
+            None => self.registry.repos.keys().cloned().collect(),
+        };
+        let mut results = Vec::new();
+        let mut unsigned_detected = 0usize;
+        for name in repo_names {
+            let repo_cfg = self.registry.repo(&name)?;
+            let tip = match vcs::read_git_ref_main(&repo_cfg.path) {
+                Ok(sha) => sha,
+                Err(_) => vcs::source_tip(repo_cfg, MAIN, self.owner)?,
+            };
+            if let Ok(auth) = self.verify_plane2_release(&name, &tip) {
+                let status = match auth {
+                    Plane2Authorization::PassedReceipt { .. } => "verified",
+                    Plane2Authorization::BreakGlassException { .. } => "break_glass",
+                };
+                results.push(json!({
+                    "repo": name,
+                    "tip": tip,
+                    "status": status,
+                    "authorization": auth,
+                }));
+                continue;
+            }
+
+            let (already_landed, prior_landing_tip) = {
+                let ledger = self.ledger.lock().unwrap();
+                let mut repo_landings = ledger.landings.iter().filter(|l| l.repo == name);
+                let mut found = false;
+                let mut last_after = None;
+                for entry in repo_landings.by_ref() {
+                    if entry.after == tip {
+                        found = true;
+                    }
+                    last_after = Some(entry.after.clone());
+                }
+                (found, last_after)
+            };
+
+            if already_landed {
+                let query = Selector {
+                    repo: name.clone(),
+                    scope: Scope::Landed,
+                    git_ref: MAIN.to_owned(),
+                    sha: Some(tip.clone()),
+                    prior_sha: None,
+                };
+                let job_state = self.ledger.lock().unwrap().find(&query).map(|j| j.state);
+                results.push(json!({
+                    "repo": name,
+                    "tip": tip,
+                    "status": "tracked_unverified",
+                    "job_state": job_state,
+                }));
+                continue;
+            }
+
+            unsigned_detected += 1;
+            let (before_opt, pub_mode) = match prior_landing_tip {
+                Some(prev) if prev != tip => (Some(prev), Publication::CurrentMain),
+                _ => match vcs::rev(&repo_cfg.path, &format!("{tip}^1")) {
+                    Ok(parent) => (Some(parent), Publication::Bootstrap),
+                    Err(_) => (None, Publication::Bootstrap),
+                },
+            };
+
+            let (enqueued_job_id, enqueue_error) = match &before_opt {
+                Some(before) => {
+                    match self.record_landing(name.clone(), before.clone(), tip.clone(), pub_mode) {
+                        Ok(landing) => (Some(landing.job_id), None),
+                        Err(err) => (None, Some(format!("{err:#}"))),
+                    }
+                }
+                None => (
+                    None,
+                    Some("cannot establish prior commit for root commit".to_owned()),
+                ),
+            };
+
+            let event_payload = json!({
+                "repo": name,
+                "git_ref": MAIN,
+                "tip": tip,
+                "prior_sha": before_opt,
+                "enqueued_job_id": enqueued_job_id,
+                "enqueue_error": enqueue_error,
+            });
+            let event_seq =
+                self.store
+                    .emit_event(&name, "unsigned_main_advance", &event_payload, false)?;
+            self.events.publish(event_seq);
+
+            results.push(json!({
+                "repo": name,
+                "tip": tip,
+                "prior_sha": before_opt,
+                "status": "unsigned_main_advance",
+                "enqueued_job_id": enqueued_job_id,
+                "enqueue_error": enqueue_error,
+                "event_seq": event_seq,
+            }));
+        }
+        Ok(json!({
+            "ok": unsigned_detected == 0,
+            "unsigned_detected": unsigned_detected,
+            "repos": results,
+        }))
+    }
+
+    pub fn break_glass_desktop(
+        &self,
+        args: &crate::break_glass::BreakGlassDesktopArgs,
+        caller_pid: u32,
+        caller_uid: u32,
+        authorizer: &dyn crate::break_glass::DesktopAuthorizer,
+    ) -> Result<Value> {
+        let (name, _) = self.registry.resolve(&args.repo)?;
+        let req = crate::break_glass::AuthorizationRequest {
+            repo: name.to_owned(),
+            sha: args.sha.clone(),
+            reason: args.reason.clone(),
+            ttl_secs: args.ttl_secs,
+            caller_pid,
+            caller_uid,
+        };
+        crate::break_glass::execute_desktop_break_glass(
+            &self.store,
+            Some(&self.events),
+            &self.key,
+            authorizer,
+            &req,
+        )
+    }
+
+    pub fn break_glass_challenge(
+        &self,
+        args: &crate::break_glass::BreakGlassChallengeArgs,
+    ) -> Result<Value> {
+        let (name, _) = self.registry.resolve(&args.repo)?;
+        let passkeys = crate::break_glass::PasskeysConfig::read_trusted(
+            &self.etc,
+            self.trust_mode.expected_uid(),
+        )?;
+        crate::break_glass::issue_webauthn_challenge(
+            &self.store,
+            &passkeys,
+            name,
+            &args.sha,
+            &args.reason,
+            args.ttl_secs,
+            crate::config::now(),
+        )
+    }
+
+    pub fn break_glass_verify(
+        &self,
+        challenge_id: &str,
+        assertion: &crate::break_glass::WebAuthnAssertion,
+    ) -> Result<Value> {
+        let passkeys = crate::break_glass::PasskeysConfig::read_trusted(
+            &self.etc,
+            self.trust_mode.expected_uid(),
+        )?;
+        let verifier = crate::break_glass::Fido2WebAuthnVerifier;
+        crate::break_glass::execute_webauthn_verify(
+            &self.store,
+            Some(&self.events),
+            &self.key,
+            &crate::break_glass::WebAuthnVerifyInput {
+                passkeys: &passkeys,
+                verifier: &verifier,
+                challenge_id,
+                assertion,
+                now_secs: crate::config::now(),
+            },
+        )
+    }
+
+    pub fn break_glass_list(
+        &self,
+        repo: Option<&str>,
+        sha: Option<&str>,
+        active_only: bool,
+    ) -> Result<Value> {
+        let resolved_repo = match repo {
+            Some(raw) => Some(self.registry.resolve(raw)?.0.to_owned()),
+            None => None,
+        };
+        let ro = self.store.open_readonly()?;
+        crate::break_glass::list_exceptions_ro(
+            Some(&ro),
+            resolved_repo.as_deref(),
+            sha,
+            active_only,
+        )
     }
 
     fn run_job(&self, job: &Job, launch: impl FnOnce(u64) -> Result<()>) -> Result<()> {

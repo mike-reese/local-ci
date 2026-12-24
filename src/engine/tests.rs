@@ -113,6 +113,7 @@ fn sample_repo(name: &str, repo_path: PathBuf) -> Repo {
         on_worktree_create: vec![],
         on_landed: vec![],
         on_deployed: vec![],
+        merge: None,
     };
     match name {
         "app" => {

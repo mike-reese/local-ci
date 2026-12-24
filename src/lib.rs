@@ -1,19 +1,20 @@
+pub mod break_glass;
 pub mod config;
 mod deploy;
 mod direct;
-mod engine;
+pub mod engine;
 mod gc;
-mod hooks;
-mod ipc;
+pub mod hooks;
+pub mod ipc;
 pub mod land;
 mod lifecycle;
 mod merge_tree;
 mod observe;
 mod push;
-mod receipt;
+pub mod receipt;
 mod runner;
 pub mod store;
-mod vcs;
+pub mod vcs;
 mod verdict;
 pub mod wt;
 
@@ -175,6 +176,27 @@ enum Action {
         #[arg(long)]
         include_ephemeral: bool,
     },
+    /// Reconcile registered repos' refs/heads/main against verified receipts and break-glass exceptions
+    ReconcileRefs {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Opt-in online divergence probe via `git ls-remote origin refs/heads/main`
+    ProbeRemote {
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long, default_value = "origin")]
+        remote: String,
+    },
+    /// Verify Plane 2 release authorization (passed Landed receipt OR unexpired exact-SHA V-04-BREAK-GLASS)
+    VerifyRelease {
+        #[arg(long, default_value = ".")]
+        repo: String,
+        #[arg(long)]
+        sha: String,
+    },
+    /// Operator-initiated-only break-glass pull-cord (polkitd desktop / WebAuthn mobile)
+    BreakGlass(break_glass::BreakGlass),
 }
 
 #[derive(Args)]
@@ -221,7 +243,7 @@ struct Register {
 }
 
 #[derive(Args)]
-struct Target {
+pub struct Target {
     #[arg(long, default_value = ".")]
     repo: String,
     #[arg(long)]
@@ -408,6 +430,7 @@ fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value>
         on_worktree_create: vec![],
         on_landed: vec![],
         on_deployed: vec![],
+        merge: None,
     };
     if let Some(existing) = cfg.repos.get(&name) {
         ensure!(
@@ -519,6 +542,21 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
             let reply = client.wait_events(since_seq, timeout_ms, include_ephemeral)?;
             return Ok((reply, true));
         }
+        Action::ProbeRemote { repo, remote } => {
+            let repo_path = PathBuf::from(&repo);
+            if repo_path.exists() {
+                return vcs::probe_remote(&repo_path, &remote);
+            }
+            let config_path = match &cli.config {
+                Some(p) => p.clone(),
+                None => RuntimeLayout::resolve()
+                    .map(|l| l.etc.join("repos.toml"))
+                    .unwrap_or_else(|_| PathBuf::from(config::ETC).join("repos.toml")),
+            };
+            let cfg = Registry::read(&config_path)?;
+            let (_, entry) = cfg.resolve(&repo)?;
+            return vcs::probe_remote(&entry.path, &remote);
+        }
         _ => {}
     }
     let config = match cli.config {
@@ -572,7 +610,59 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
         | Action::MergeTree(_)
         | Action::Contract(_)
         | Action::Subscribe { .. }
-        | Action::WaitEvents { .. } => unreachable!(),
+        | Action::WaitEvents { .. }
+        | Action::ProbeRemote { .. } => unreachable!(),
+        Action::ReconcileRefs { repo } => {
+            let resolved = match repo {
+                Some(raw) => Some(cfg.resolve(&raw)?.0.to_owned()),
+                None => None,
+            };
+            let reply = client.call(Message::ReconcileRefs { repo: resolved })?;
+            let ok = reply["ok"].as_bool().unwrap_or(false);
+            return Ok((reply, ok));
+        }
+        Action::VerifyRelease { repo, sha } => {
+            let repo_name = cfg.resolve(&repo)?.0.to_owned();
+            client.call(Message::VerifyRelease {
+                repo: repo_name,
+                sha,
+            })?
+        }
+        Action::BreakGlass(cmd) => match cmd.action {
+            break_glass::BreakGlassAction::Desktop(mut args) => {
+                args.repo = cfg.resolve(&args.repo)?.0.to_owned();
+                client.call(Message::BreakGlassDesktop(args))?
+            }
+            break_glass::BreakGlassAction::Challenge(mut args) => {
+                args.repo = cfg.resolve(&args.repo)?.0.to_owned();
+                client.call(Message::BreakGlassChallenge(args))?
+            }
+            break_glass::BreakGlassAction::Verify(args) => {
+                let assertion = break_glass::parse_assertion_arg(&args.assertion)?;
+                client.call(Message::BreakGlassVerify {
+                    challenge_id: args.challenge_id,
+                    assertion,
+                })?
+            }
+            break_glass::BreakGlassAction::List(mut args) => {
+                if let Some(raw) = &args.repo {
+                    args.repo = Some(cfg.resolve(raw)?.0.to_owned());
+                }
+                if client.is_reachable() {
+                    client.call(Message::BreakGlassList(args))?
+                } else {
+                    let data_dir = RuntimeLayout::resolve()?.data;
+                    let db_file = store::db_path(&data_dir);
+                    let ro = store::StoreReadOnly::open_if_exists(&db_file)?;
+                    break_glass::list_exceptions_ro(
+                        ro.as_ref(),
+                        args.repo.as_deref(),
+                        args.sha.as_deref(),
+                        args.active_only,
+                    )?
+                }
+            }
+        },
         Action::Land(cmd) => {
             let data_dir = RuntimeLayout::resolve()?.data;
             let db_file = store::db_path(&data_dir);

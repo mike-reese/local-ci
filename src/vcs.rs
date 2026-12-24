@@ -78,6 +78,166 @@ pub fn rev(path: &Path, reference: &str) -> Result<String> {
     Ok(sha)
 }
 
+/// Resolve the Git common directory for a checkout or worktree by inspecting `.git` directly.
+fn resolve_git_common_dir(repo_path: &Path) -> Result<PathBuf> {
+    let dot_git = repo_path.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git)?;
+        let target = raw
+            .trim()
+            .strip_prefix("gitdir:")
+            .context("invalid .git file")?
+            .trim();
+        let p = Path::new(target);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo_path.join(p)
+        }
+    } else {
+        repo_path.to_path_buf()
+    };
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file() {
+        let rel = fs::read_to_string(&commondir_file)?;
+        let rel = rel.trim();
+        let p = Path::new(rel);
+        Ok(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            git_dir.join(p)
+        })
+    } else {
+        Ok(git_dir)
+    }
+}
+
+fn read_git_ref_from_files(git_common: &Path, git_ref: &str, depth: u8) -> Result<String> {
+    ensure!(depth < 8, "symref loop while reading {git_ref}");
+    let loose = git_common.join(git_ref);
+    if loose.is_file() {
+        let content =
+            fs::read_to_string(&loose).with_context(|| format!("reading {}", loose.display()))?;
+        let trimmed = content.trim();
+        if let Some(target) = trimmed.strip_prefix("ref:") {
+            return read_git_ref_from_files(git_common, target.trim(), depth + 1);
+        }
+        ensure!(
+            lower_hex(trimmed, 40),
+            "invalid SHA in loose ref {}",
+            loose.display()
+        );
+        return Ok(trimmed.to_owned());
+    }
+    let packed = git_common.join("packed-refs");
+    if packed.is_file() {
+        let content =
+            fs::read_to_string(&packed).with_context(|| format!("reading {}", packed.display()))?;
+        for line in content.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                continue;
+            }
+            if let Some((sha, name)) = line.split_once(' ') {
+                if name == git_ref {
+                    ensure!(
+                        lower_hex(sha, 40),
+                        "invalid SHA for {git_ref} in {}",
+                        packed.display()
+                    );
+                    return Ok(sha.to_owned());
+                }
+            }
+        }
+    }
+    anyhow::bail!("ref {git_ref} not found in loose refs or packed-refs")
+}
+
+/// Directly read `refs/heads/main` from `.git/refs/heads/main` or `.git/packed-refs`.
+pub fn read_git_ref_main(repo_path: &Path) -> Result<String> {
+    let common = resolve_git_common_dir(repo_path)?;
+    read_git_ref_from_files(&common, MAIN, 0)
+}
+
+/// Opt-in online divergence probe using `git ls-remote <remote> refs/heads/main`.
+/// Catches detached `HEAD:main` pushes and out-of-band remote advances that bypassed local `refs/heads/main`.
+pub fn probe_remote(repo_path: &Path, remote: &str) -> Result<(Value, bool)> {
+    crate::config::slug(remote)?;
+    let canonical = repo_path
+        .canonicalize()
+        .with_context(|| format!("resolving repo path {}", repo_path.display()))?;
+    let local_sha = read_git_ref_main(&canonical).or_else(|_| rev(&canonical, MAIN))?;
+    let out = checked(
+        Command::new("/usr/bin/git")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-C")
+            .arg(&canonical)
+            .args(["ls-remote", "--exit-code", "--refs", remote, MAIN]),
+    )
+    .with_context(|| format!("probing {remote} {MAIN} via git ls-remote"))?;
+    let (remote_sha, reference) = out
+        .lines()
+        .next()
+        .and_then(|line| line.split_once('\t'))
+        .context("missing remote refs/heads/main in ls-remote output")?;
+    ensure!(
+        reference == MAIN && lower_hex(remote_sha, 40),
+        "invalid remote main entry in ls-remote output"
+    );
+    let remote_in_local_odb =
+        git(&canonical, &["cat-file", "-t", remote_sha]).is_ok_and(|t| t == "commit");
+    let (state, bypass_detected, reason) = if local_sha == remote_sha {
+        ("equal", false, None)
+    } else if remote_in_local_odb
+        && git(
+            &canonical,
+            &["merge-base", "--is-ancestor", remote_sha, &local_sha],
+        )
+        .is_ok()
+    {
+        ("local_ahead", false, None)
+    } else if remote_in_local_odb
+        && git(
+            &canonical,
+            &["merge-base", "--is-ancestor", &local_sha, remote_sha],
+        )
+        .is_ok()
+    {
+        (
+            "remote_ahead",
+            true,
+            Some("remote refs/heads/main is ahead of local refs/heads/main (detached HEAD:main push or unpulled remote advance)"),
+        )
+    } else if !remote_in_local_odb {
+        (
+            "remote_ahead_unfetched",
+            true,
+            Some("remote refs/heads/main points to a commit absent from local object store"),
+        )
+    } else {
+        (
+            "diverged",
+            true,
+            Some("remote refs/heads/main diverged from local refs/heads/main"),
+        )
+    };
+    let report = json!({
+        "ok": !bypass_detected,
+        "repo": canonical,
+        "remote": remote,
+        "git_ref": MAIN,
+        "local_sha": local_sha,
+        "remote_sha": remote_sha,
+        "state": state,
+        "remote_commit_in_local_odb": remote_in_local_odb,
+        "bypass_detected": bypass_detected,
+        "reason": reason,
+    });
+    Ok((report, !bypass_detected))
+}
+
 pub fn head_ref(path: &Path) -> Result<String> {
     git(path, &["symbolic-ref", "HEAD"])
 }

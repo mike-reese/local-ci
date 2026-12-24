@@ -10,6 +10,166 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
+pub const BREAK_GLASS_KIND: &str = "V-04-BREAK-GLASS";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BreakGlassPayload {
+    pub version: u32,
+    pub kind: String,
+    pub exception_id: String,
+    pub repo: String,
+    pub git_ref: String,
+    pub sha: String,
+    pub reason: String,
+    pub auth_method: String,
+    pub auth_subject: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BreakGlassReceipt {
+    pub payload: BreakGlassPayload,
+    pub signature: String,
+}
+
+impl BreakGlassReceipt {
+    fn signing_bytes(payload: &BreakGlassPayload) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&("local-ci.break-glass.v1", payload))?)
+    }
+
+    pub fn issue(key: &Ed25519KeyPair, payload: BreakGlassPayload) -> Result<Self> {
+        let signature = hex::encode(key.sign(&Self::signing_bytes(&payload)?).as_ref());
+        let receipt = Self { payload, signature };
+        receipt.verify_at(
+            key.public_key().as_ref(),
+            &receipt.payload.repo,
+            &receipt.payload.sha,
+            receipt.payload.issued_at,
+        )?;
+        Ok(receipt)
+    }
+
+    pub fn verify_at(
+        &self,
+        public: &[u8],
+        expected_repo: &str,
+        expected_sha: &str,
+        at_unix_secs: u64,
+    ) -> Result<()> {
+        ensure!(
+            lower_hex(&self.signature, 128),
+            "invalid break-glass signature encoding"
+        );
+        UnparsedPublicKey::new(&ED25519, public)
+            .verify(
+                &Self::signing_bytes(&self.payload)?,
+                &hex::decode(&self.signature)?,
+            )
+            .map_err(|_| anyhow::anyhow!("invalid break-glass signature"))?;
+        let p = &self.payload;
+        slug(&p.repo)?;
+        ensure!(
+            p.version == 1
+                && p.kind == BREAK_GLASS_KIND
+                && !p.exception_id.trim().is_empty()
+                && p.git_ref == MAIN
+                && lower_hex(&p.sha, 40)
+                && !p.reason.trim().is_empty()
+                && matches!(
+                    p.auth_method.as_str(),
+                    "polkit_desktop" | "web_authn_mobile"
+                )
+                && !p.auth_subject.trim().is_empty()
+                && p.issued_at > 0
+                && p.expires_at > p.issued_at,
+            "malformed break-glass receipt"
+        );
+        ensure!(
+            p.repo == expected_repo && p.sha == expected_sha,
+            "break-glass receipt repo or SHA mismatch"
+        );
+        ensure!(
+            at_unix_secs >= p.issued_at && at_unix_secs < p.expires_at,
+            "break-glass receipt expired or not yet valid"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "authorization", rename_all = "snake_case")]
+pub enum Plane2Authorization {
+    PassedReceipt {
+        job_id: u64,
+        sha: String,
+    },
+    BreakGlassException {
+        exception_id: String,
+        sha: String,
+        expires_at: u64,
+        auth_method: String,
+    },
+}
+
+/// Cryptographic Plane 2 release verification boundary:
+/// accepts ONLY a cryptographically valid `verdict == passed` Landed receipt
+/// OR an unexpired, cryptographically signed exact-SHA `V-04-BREAK-GLASS` exception.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_plane2_authorization(
+    repo: &str,
+    sha: &str,
+    active_pubkey: &[u8],
+    legacy_pubkeys: &[LegacyPubkey],
+    landed_receipt: Option<(&Receipt, &Identity, bool)>,
+    break_glass_candidates: &[BreakGlassReceipt],
+    at_unix_secs: u64,
+) -> Result<Plane2Authorization> {
+    slug(repo)?;
+    ensure!(lower_hex(sha, 40), "expected lowercase 40-char commit SHA");
+    if let Some((receipt, identity, require_artifacts)) = landed_receipt {
+        let r = &identity.revision;
+        if r.repo == repo
+            && r.scope == Scope::Landed
+            && r.git_ref == MAIN
+            && r.sha == sha
+            && receipt.payload.verdict == Verdict::Passed
+            && receipt
+                .verify_with_keys(
+                    Some(active_pubkey),
+                    legacy_pubkeys,
+                    identity,
+                    require_artifacts,
+                    None,
+                )
+                .is_ok()
+        {
+            return Ok(Plane2Authorization::PassedReceipt {
+                job_id: receipt.payload.job_id.unwrap_or(identity.run_id),
+                sha: sha.to_owned(),
+            });
+        }
+    }
+    for candidate in break_glass_candidates {
+        if candidate
+            .verify_at(active_pubkey, repo, sha, at_unix_secs)
+            .is_ok()
+        {
+            return Ok(Plane2Authorization::BreakGlassException {
+                exception_id: candidate.payload.exception_id.clone(),
+                sha: candidate.payload.sha.clone(),
+                expires_at: candidate.payload.expires_at,
+                auth_method: candidate.payload.auth_method.clone(),
+            });
+        }
+    }
+    bail!(
+        "Plane 2 verification failed for {repo}@{sha}: requires a verified passed Landed receipt or an unexpired exact-SHA {BREAK_GLASS_KIND} exception"
+    )
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {

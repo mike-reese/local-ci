@@ -510,6 +510,41 @@ CREATE TABLE IF NOT EXISTS events_outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_acked_occurred ON events_outbox(acked, occurred_ms);
 
+CREATE TABLE IF NOT EXISTS break_glass_challenges (
+    challenge_id TEXT PRIMARY KEY,
+    challenge_b64url TEXT NOT NULL UNIQUE,
+    repo TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    ttl_secs INTEGER NOT NULL,
+    rp_id TEXT NOT NULL,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    consumed_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_bg_challenges_expires ON break_glass_challenges(expires_at);
+
+CREATE TABLE IF NOT EXISTS passkey_sign_counts (
+    credential_id TEXT PRIMARY KEY,
+    sign_count INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS break_glass_exceptions (
+    exception_id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    git_ref TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    auth_method TEXT NOT NULL,
+    auth_subject TEXT NOT NULL,
+    issued_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    receipt_json TEXT NOT NULL,
+    receipt_sha256 TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bg_exceptions_repo_sha ON break_glass_exceptions(repo, sha, expires_at);
+
 CREATE VIEW IF NOT EXISTS v1_delivery_stage_span AS
 SELECT span_id,
        repo AS repository,
@@ -970,6 +1005,35 @@ pub struct PruneRingReport {
     pub deleted_outbox: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BreakGlassChallengeRow {
+    pub challenge_id: String,
+    pub challenge_b64url: String,
+    pub repo: String,
+    pub sha: String,
+    pub reason: String,
+    pub ttl_secs: u64,
+    pub rp_id: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub consumed_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BreakGlassExceptionRow {
+    pub exception_id: String,
+    pub repo: String,
+    pub git_ref: String,
+    pub sha: String,
+    pub reason: String,
+    pub auth_method: String,
+    pub auth_subject: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub receipt_json: String,
+    pub receipt_sha256: String,
+}
+
 pub struct Store {
     path: PathBuf,
     conn: Mutex<Connection>,
@@ -1198,6 +1262,43 @@ const BREAKER_COLS: &str = "\
 breaker_id, repo, culprit_sha, fenced_footprint_json, active, cleared_by_sha, reason, \
 created_ms, cleared_ms";
 
+const BG_CHALLENGE_COLS: &str = "\
+challenge_id, challenge_b64url, repo, sha, reason, ttl_secs, rp_id, issued_at, expires_at, consumed_at";
+
+const BG_EXCEPTION_COLS: &str = "\
+exception_id, repo, git_ref, sha, reason, auth_method, auth_subject, issued_at, expires_at, receipt_json, receipt_sha256";
+
+fn parse_bg_challenge(row: &rusqlite::Row<'_>) -> rusqlite::Result<BreakGlassChallengeRow> {
+    Ok(BreakGlassChallengeRow {
+        challenge_id: row.get(0)?,
+        challenge_b64url: row.get(1)?,
+        repo: row.get(2)?,
+        sha: row.get(3)?,
+        reason: row.get(4)?,
+        ttl_secs: row.get::<_, i64>(5)? as u64,
+        rp_id: row.get(6)?,
+        issued_at: row.get::<_, i64>(7)? as u64,
+        expires_at: row.get::<_, i64>(8)? as u64,
+        consumed_at: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+    })
+}
+
+fn parse_bg_exception(row: &rusqlite::Row<'_>) -> rusqlite::Result<BreakGlassExceptionRow> {
+    Ok(BreakGlassExceptionRow {
+        exception_id: row.get(0)?,
+        repo: row.get(1)?,
+        git_ref: row.get(2)?,
+        sha: row.get(3)?,
+        reason: row.get(4)?,
+        auth_method: row.get(5)?,
+        auth_subject: row.get(6)?,
+        issued_at: row.get::<_, i64>(7)? as u64,
+        expires_at: row.get::<_, i64>(8)? as u64,
+        receipt_json: row.get(9)?,
+        receipt_sha256: row.get(10)?,
+    })
+}
+
 impl StoreReadOnly {
     pub fn open(path: &Path) -> Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -1413,6 +1514,43 @@ impl StoreReadOnly {
             self.conn
                 .query_row("SELECT COUNT(*) FROM submissions", [], |r| r.get(0))?;
         Ok((events as u64, transitions as u64, submissions as u64))
+    }
+
+    pub fn list_break_glass_exceptions(
+        &self,
+        repo: Option<&str>,
+        sha: Option<&str>,
+        active_at_secs: Option<u64>,
+    ) -> Result<Vec<BreakGlassExceptionRow>> {
+        let mut clauses = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(r) = repo {
+            clauses.push(format!("repo = ?{}", values.len() + 1));
+            values.push(rusqlite::types::Value::Text(r.to_owned()));
+        }
+        if let Some(s) = sha {
+            clauses.push(format!("sha = ?{}", values.len() + 1));
+            values.push(rusqlite::types::Value::Text(s.to_owned()));
+        }
+        if let Some(now_s) = active_at_secs {
+            clauses.push(format!("expires_at > ?{}", values.len() + 1));
+            values.push(rusqlite::types::Value::Integer(now_s as i64));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {BG_EXCEPTION_COLS} FROM break_glass_exceptions{where_sql} ORDER BY issued_at DESC, exception_id DESC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), parse_bg_exception)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 
@@ -2259,6 +2397,195 @@ impl Store {
             params![max_seq as i64],
         )?;
         Ok(n)
+    }
+
+    pub fn insert_break_glass_challenge(&self, row: &BreakGlassChallengeRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO break_glass_challenges (
+                challenge_id, challenge_b64url, repo, sha, reason, ttl_secs,
+                rp_id, issued_at, expires_at, consumed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            params![
+                &row.challenge_id,
+                &row.challenge_b64url,
+                &row.repo,
+                &row.sha,
+                &row.reason,
+                row.ttl_secs as i64,
+                &row.rp_id,
+                row.issued_at as i64,
+                row.expires_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_break_glass_challenge(
+        &self,
+        challenge_id: &str,
+    ) -> Result<Option<BreakGlassChallengeRow>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            &format!(
+                "SELECT {BG_CHALLENGE_COLS} FROM break_glass_challenges WHERE challenge_id = ?1"
+            ),
+            params![challenge_id],
+            parse_bg_challenge,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn get_passkey_sign_count(&self, credential_id: &str) -> Result<u32> {
+        let conn = self.conn.lock().unwrap();
+        let count: Option<i64> = conn
+            .query_row(
+                "SELECT sign_count FROM passkey_sign_counts WHERE credential_id = ?1",
+                params![credential_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(count.unwrap_or(0) as u32)
+    }
+
+    /// Atomically consume a single-use WebAuthn challenge and update the credential sign counter.
+    /// Fails closed if already consumed, expired, or sign counter regressed.
+    pub fn consume_break_glass_challenge(
+        &self,
+        challenge_id: &str,
+        credential_id: &str,
+        new_sign_count: u32,
+        now_secs: u64,
+    ) -> Result<BreakGlassChallengeRow> {
+        let ts_ms = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                &format!(
+                    "SELECT {BG_CHALLENGE_COLS} FROM break_glass_challenges WHERE challenge_id = ?1"
+                ),
+                params![challenge_id],
+                parse_bg_challenge,
+            )
+            .optional()?
+            .with_context(|| format!("unknown break-glass challenge {challenge_id}"))?;
+        ensure!(
+            row.consumed_at.is_none(),
+            "break-glass challenge {challenge_id} has already been consumed"
+        );
+        ensure!(
+            now_secs < row.expires_at,
+            "break-glass challenge {challenge_id} has expired"
+        );
+        let prev_count: u32 = tx
+            .query_row(
+                "SELECT sign_count FROM passkey_sign_counts WHERE credential_id = ?1",
+                params![credential_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0) as u32;
+        if prev_count > 0 || new_sign_count > 0 {
+            ensure!(
+                new_sign_count > prev_count,
+                "WebAuthn sign counter did not advance ({new_sign_count} <= {prev_count})"
+            );
+            tx.execute(
+                "INSERT INTO passkey_sign_counts (credential_id, sign_count, updated_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(credential_id) DO UPDATE SET
+                     sign_count = excluded.sign_count,
+                     updated_ms = excluded.updated_ms",
+                params![credential_id, new_sign_count as i64, ts_ms as i64],
+            )?;
+        }
+        let updated = tx.execute(
+            "UPDATE break_glass_challenges
+                SET consumed_at = ?1
+              WHERE challenge_id = ?2 AND consumed_at IS NULL",
+            params![now_secs as i64, challenge_id],
+        )?;
+        ensure!(
+            updated == 1,
+            "break-glass challenge {challenge_id} was concurrently consumed"
+        );
+        tx.commit()?;
+        Ok(BreakGlassChallengeRow {
+            consumed_at: Some(now_secs),
+            ..row
+        })
+    }
+
+    pub fn record_break_glass_exception(
+        &self,
+        receipt: &crate::receipt::BreakGlassReceipt,
+    ) -> Result<(BreakGlassExceptionRow, u64)> {
+        let ts_ms = now_ms();
+        let receipt_json = serde_json::to_string(receipt)?;
+        let receipt_sha256 = digest(receipt_json.as_bytes());
+        let p = &receipt.payload;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO break_glass_exceptions (
+                exception_id, repo, git_ref, sha, reason, auth_method, auth_subject,
+                issued_at, expires_at, receipt_json, receipt_sha256
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                &p.exception_id,
+                &p.repo,
+                &p.git_ref,
+                &p.sha,
+                &p.reason,
+                &p.auth_method,
+                &p.auth_subject,
+                p.issued_at as i64,
+                p.expires_at as i64,
+                &receipt_json,
+                &receipt_sha256,
+            ],
+        )?;
+        let seq = push_outbox_event(
+            &tx,
+            &p.repo,
+            "break_glass_executed",
+            &json!({
+                "exception_id": p.exception_id,
+                "kind": p.kind,
+                "repo": p.repo,
+                "git_ref": p.git_ref,
+                "sha": p.sha,
+                "reason": p.reason,
+                "auth_method": p.auth_method,
+                "auth_subject": p.auth_subject,
+                "issued_at": p.issued_at,
+                "expires_at": p.expires_at,
+                "receipt_sha256": receipt_sha256,
+            }),
+            ts_ms,
+            false,
+        )?;
+        let row = tx.query_row(
+            &format!(
+                "SELECT {BG_EXCEPTION_COLS} FROM break_glass_exceptions WHERE exception_id = ?1"
+            ),
+            params![&p.exception_id],
+            parse_bg_exception,
+        )?;
+        tx.commit()?;
+        Ok((row, seq))
+    }
+
+    pub fn list_break_glass_exceptions(
+        &self,
+        repo: Option<&str>,
+        sha: Option<&str>,
+        active_at_secs: Option<u64>,
+    ) -> Result<Vec<BreakGlassExceptionRow>> {
+        self.open_readonly()?
+            .list_break_glass_exceptions(repo, sha, active_at_secs)
     }
 
     /// Lawful `ring_30d` pruning: ONLY prunes ephemeral `delivery_stage_spans`,

@@ -1,6 +1,6 @@
 use crate::config::{hash_file, RuntimeLayout, TrustMode, SOCKET};
 use crate::engine::{Attempt, Engine, Job, Prepare, Proof, Publication, Selector};
-use crate::{gc, land, store, vcs};
+use crate::{break_glass, gc, land, store, vcs};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -116,6 +116,21 @@ pub enum Message {
         #[serde(default)]
         active_only: bool,
     },
+    ReconcileRefs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
+    VerifyRelease {
+        repo: String,
+        sha: String,
+    },
+    BreakGlassDesktop(break_glass::BreakGlassDesktopArgs),
+    BreakGlassChallenge(break_glass::BreakGlassChallengeArgs),
+    BreakGlassVerify {
+        challenge_id: String,
+        assertion: break_glass::WebAuthnAssertion,
+    },
+    BreakGlassList(break_glass::BreakGlassListArgs),
 }
 
 fn authenticate(stream: &UnixStream, allowed: u32) -> Result<()> {
@@ -131,9 +146,20 @@ fn line(input: impl BufRead) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(
     engine: &Engine,
     uid: u32,
+    allowed: u32,
+    request: Message,
+) -> Result<(Value, Option<File>)> {
+    dispatch_with_peer(engine, uid, std::process::id(), allowed, request)
+}
+
+pub(crate) fn dispatch_with_peer(
+    engine: &Engine,
+    uid: u32,
+    pid: u32,
     allowed: u32,
     request: Message,
 ) -> Result<(Value, Option<File>)> {
@@ -150,8 +176,16 @@ pub(crate) fn dispatch(
         | Message::Subscribe { .. }
         | Message::Wait { .. }
         | Message::LandStatus { .. }
-        | Message::BreakerList { .. } => {
+        | Message::BreakerList { .. }
+        | Message::VerifyRelease { .. }
+        | Message::BreakGlassList(_)
+        | Message::ReconcileRefs { .. } => {
             ensure!(uid == allowed || uid == 0, "unauthorized socket peer")
+        }
+        Message::BreakGlassDesktop(_)
+        | Message::BreakGlassChallenge(_)
+        | Message::BreakGlassVerify { .. } => {
+            ensure!(uid == allowed || uid == 0, "unauthorized break-glass peer")
         }
         _ => ensure!(uid == allowed, "unauthorized socket operation"),
     }
@@ -190,6 +224,35 @@ pub(crate) fn dispatch(
         Message::BreakerTrip(args) => engine.breaker_trip(&args)?,
         Message::BreakerList { repo, active_only } => {
             engine.breaker_list(repo.as_deref(), active_only)?
+        }
+        Message::ReconcileRefs { repo } => engine.reconcile_refs(repo.as_deref())?,
+        Message::VerifyRelease { repo, sha } => {
+            let auth = engine.verify_plane2_release(&repo, &sha)?;
+            json!({
+                "ok": true,
+                "repo": repo,
+                "sha": sha,
+                "proof": auth,
+            })
+        }
+        Message::BreakGlassDesktop(args) => {
+            let authorizer =
+                match std::env::var_os("LOCAL_CI_POLKIT_BUS_SOCKET").filter(|v| !v.is_empty()) {
+                    Some(path) => break_glass::PolkitDbusAuthorizer::with_socket(
+                        PathBuf::from(path),
+                        Duration::from_secs(60),
+                    ),
+                    None => break_glass::PolkitDbusAuthorizer::system(),
+                };
+            engine.break_glass_desktop(&args, pid, uid, &authorizer)?
+        }
+        Message::BreakGlassChallenge(args) => engine.break_glass_challenge(&args)?,
+        Message::BreakGlassVerify {
+            challenge_id,
+            assertion,
+        } => engine.break_glass_verify(&challenge_id, &assertion)?,
+        Message::BreakGlassList(args) => {
+            engine.break_glass_list(args.repo.as_deref(), args.sha.as_deref(), args.active_only)?
         }
         Message::Prepare(query) => engine.prepare(query)?,
         Message::PrepareStatus(query) => engine.prepare_status(query, false)?,
@@ -348,7 +411,9 @@ fn serve_subscribe(
 }
 
 pub fn serve(mut stream: UnixStream, allowed: u32, engine: &Engine) -> Result<()> {
-    let uid = rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw();
+    let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+    let uid = peer.uid.as_raw();
+    let pid = peer.pid.as_raw_nonzero().get() as u32;
     ensure!(uid == allowed || uid == 0, "unauthorized socket peer");
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -363,7 +428,7 @@ pub fn serve(mut stream: UnixStream, allowed: u32, engine: &Engine) -> Result<()
     }
     let reply = message
         .map_err(anyhow::Error::from)
-        .and_then(|msg| dispatch(engine, uid, allowed, msg));
+        .and_then(|msg| dispatch_with_peer(engine, uid, pid, allowed, msg));
     match reply {
         Ok((value, payload)) => {
             writeln!(stream, "{value}")?;
@@ -432,6 +497,20 @@ pub fn daemon(socket_override: Option<&Path>) -> Result<()> {
             }
         });
     }
+    let reconciler = engine.clone();
+    let reconcile_interval = std::env::var("LOCAL_CI_RECONCILE_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms.max(50)))
+        .unwrap_or_else(|| Duration::from_secs(5));
+    std::thread::spawn(move || {
+        while !reconciler.events.is_closed() {
+            if let Err(e) = reconciler.reconcile_refs(None) {
+                eprintln!("CI ref reconciler warning. {e:#}");
+            }
+            std::thread::sleep(reconcile_interval);
+        }
+    });
     for stream in listener.incoming() {
         let stream = stream?;
         let engine = engine.clone();

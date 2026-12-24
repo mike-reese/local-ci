@@ -15,6 +15,9 @@ pub const SOCKET: &str = "/run/local-ci.sock";
 pub const BIN: &str = "/usr/local/lib/local-ci/local-ci";
 pub const MAIN: &str = "refs/heads/main";
 pub const DEFAULT_BUILDER_USER: &str = "local-ci";
+pub const DEFAULT_MERGIRAF_PATH: &str = "/usr/bin/mergiraf";
+pub const DEFAULT_MERGE_EXCLUDES: &[&str] =
+    &["adapters/schema/**", "data/schema/**", "**/routes*.blood"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustMode {
@@ -239,6 +242,111 @@ impl NetworkFetch {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeDriver {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+}
+
+impl MergeDriver {
+    pub fn program_and_args(&self) -> Result<(&Path, &[String])> {
+        match (&self.command, self.argv.split_first()) {
+            (Some(cmd), None) => {
+                ensure!(
+                    cmd.is_absolute() && !cmd.as_os_str().is_empty(),
+                    "merge driver command must be an absolute path"
+                );
+                Ok((cmd.as_path(), &[]))
+            }
+            (None, Some((prog, rest))) => {
+                ensure!(
+                    !prog.is_empty()
+                        && Path::new(prog).is_absolute()
+                        && self.argv.iter().all(|a| !a.contains('\0')),
+                    "merge driver argv[0] must be an absolute path without NUL bytes"
+                );
+                Ok((Path::new(prog), rest))
+            }
+            (Some(_), Some(_)) => {
+                anyhow::bail!("merge driver must specify either command or argv, not both")
+            }
+            (None, None) => {
+                anyhow::bail!("merge driver must specify either command or non-empty argv")
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.program_and_args().map(|_| ())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MergeConfig {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub driver: BTreeMap<String, MergeDriver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mergiraf: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub auto_mergiraf: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+impl Default for MergeConfig {
+    fn default() -> Self {
+        Self {
+            driver: BTreeMap::new(),
+            mergiraf: None,
+            auto_mergiraf: true,
+            exclude: Vec::new(),
+        }
+    }
+}
+
+impl MergeConfig {
+    pub fn validate(&self) -> Result<()> {
+        for (ext, driver) in &self.driver {
+            ensure!(
+                !ext.is_empty()
+                    && ext
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "invalid merge driver extension {ext:?}"
+            );
+            driver.validate()?;
+        }
+        if let Some(mergiraf) = &self.mergiraf {
+            ensure!(
+                mergiraf.is_absolute(),
+                "merge.mergiraf must be an absolute path"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn effective_mergiraf(&self) -> Option<&Path> {
+        if let Some(path) = &self.mergiraf {
+            return Some(path.as_path());
+        }
+        if self.auto_mergiraf {
+            let default = Path::new(DEFAULT_MERGIRAF_PATH);
+            if default.is_file() {
+                return Some(default);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Repo {
@@ -277,6 +385,8 @@ pub struct Repo {
     pub on_landed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on_deployed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeConfig>,
 }
 
 impl Repo {
@@ -503,6 +613,9 @@ impl Registry {
                 for file in &publish.required_files {
                     safe_rel_path(file)?;
                 }
+            }
+            if let Some(merge) = &repo.merge {
+                merge.validate()?;
             }
             for (hook_name, argv) in [
                 ("on_worktree_create", &repo.on_worktree_create),

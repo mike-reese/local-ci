@@ -504,11 +504,17 @@ pub fn daemon(socket_override: Option<&Path>) -> Result<()> {
         .map(|ms| Duration::from_millis(ms.max(50)))
         .unwrap_or_else(|| Duration::from_secs(5));
     std::thread::spawn(move || {
+        let mut baselines = reconciler.snapshot_main_tips();
         while !reconciler.events.is_closed() {
-            if let Err(e) = reconciler.reconcile_refs(None) {
-                eprintln!("CI ref reconciler warning. {e:#}");
-            }
             std::thread::sleep(reconcile_interval);
+            if reconciler.events.is_closed() {
+                break;
+            }
+            for repo in reconciler.changed_main_tips(&mut baselines) {
+                if let Err(e) = reconciler.reconcile_refs(Some(&repo)) {
+                    eprintln!("CI ref reconciler warning for {repo}. {e:#}");
+                }
+            }
         }
     });
     for stream in listener.incoming() {

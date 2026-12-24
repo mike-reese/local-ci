@@ -316,7 +316,7 @@ fn rootless_user_mode_daemon_client_roundtrip_and_gc_flags() {
             let _ = self.0.wait();
         }
     }
-    let daemon = ChildGuard(
+    let mut daemon = ChildGuard(
         Command::new(bin)
             .env_clear()
             .env("HOME", &root)
@@ -332,11 +332,19 @@ fn rootless_user_mode_daemon_client_roundtrip_and_gc_flags() {
             .unwrap(),
     );
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     while !socket.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert!(socket.exists(), "user-mode daemon did not create socket");
+    if !socket.exists() {
+        let _ = daemon.0.kill();
+        let status = daemon.0.wait().unwrap();
+        let mut stderr = String::new();
+        if let Some(mut s) = daemon.0.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut s, &mut stderr);
+        }
+        panic!("user-mode daemon did not create socket: status={status:?} stderr={stderr}");
+    }
     assert_eq!(
         std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
         0o600

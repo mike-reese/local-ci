@@ -17,6 +17,7 @@ use preparation::{Disposition, Preparation};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -1690,6 +1691,34 @@ impl Engine {
             &bg_receipts,
             at_unix_secs,
         )
+    }
+
+    /// Record each registered repository's current `refs/heads/main` SHA so the periodic
+    /// background reconciler does not backfill historical unverified repos on daemon startup.
+    pub fn snapshot_main_tips(&self) -> BTreeMap<String, String> {
+        let mut tips = BTreeMap::new();
+        for (name, repo_cfg) in &self.registry.repos {
+            if let Ok(sha) = vcs::read_git_ref_main(&repo_cfg.path) {
+                tips.insert(name.clone(), sha);
+            }
+        }
+        tips
+    }
+
+    /// Return registered repositories whose `refs/heads/main` changed since the last observed
+    /// baseline, updating `baselines` in place.
+    pub fn changed_main_tips(&self, baselines: &mut BTreeMap<String, String>) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (name, repo_cfg) in &self.registry.repos {
+            let Ok(sha) = vcs::read_git_ref_main(&repo_cfg.path) else {
+                continue;
+            };
+            if baselines.get(name).map(String::as_str) != Some(sha.as_str()) {
+                baselines.insert(name.clone(), sha);
+                changed.push(name.clone());
+            }
+        }
+        changed
     }
 
     /// Reconcile registered repositories' `.git/refs/heads/main` + `packed-refs`.

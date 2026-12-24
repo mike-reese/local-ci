@@ -582,3 +582,46 @@ fn plane2_verification_accepts_only_passed_receipt_or_unexpired_exact_sha_break_
         .unwrap();
     assert_eq!(remaining.len(), 1);
 }
+
+#[test]
+fn background_reconciler_baselines_skip_startup_backfill_and_catch_advances() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("demo");
+    let data_dir = tmp.path().join("data");
+    let etc_dir = tmp.path().join("etc");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&etc_dir).unwrap();
+    let (_c1, c2) = init_repo_with_two_commits(&repo_dir);
+    let key = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+    let engine = Engine::open_configured(
+        &data_dir,
+        etc_dir,
+        PathBuf::from("/usr/bin/true"),
+        TrustMode::User,
+        make_registry("demo", repo_dir.clone()),
+        key,
+        Vec::new(),
+        None,
+        rustix::process::geteuid().as_raw(),
+        "f".repeat(64),
+    )
+    .unwrap();
+
+    // Startup snapshot records existing historical tip without reporting a change.
+    let mut baselines = engine.snapshot_main_tips();
+    assert_eq!(baselines.get("demo").map(String::as_str), Some(c2.as_str()));
+    assert!(engine.changed_main_tips(&mut baselines).is_empty());
+
+    // Advancing main without a receipt is detected immediately on the next tick.
+    fs::write(repo_dir.join("README.md"), "c3\n").unwrap();
+    git(&repo_dir, &["add", "."]);
+    git(&repo_dir, &["commit", "-m", "c3"]);
+    let c3 = git(&repo_dir, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        engine.changed_main_tips(&mut baselines),
+        vec!["demo".to_owned()]
+    );
+    assert_eq!(baselines.get("demo").map(String::as_str), Some(c3.as_str()));
+    // Subsequent tick with no new advance stays quiet.
+    assert!(engine.changed_main_tips(&mut baselines).is_empty());
+}

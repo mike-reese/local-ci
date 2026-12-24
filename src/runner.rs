@@ -419,7 +419,10 @@ pub fn worker_steps(job_id: u64, jobs: u64, request_digest: &str) -> Result<()> 
         File::open(Path::new(ETC).join("ci-signer.key")).is_err(),
         "isolated worker can read signer key"
     );
-    let layout = RuntimeLayout::resolve()?;
+    let data = std::env::var_os("LOCAL_CI_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(crate::config::DATA));
     let bytes = fs::read(Path::new(WORK_ROOT).join("request.json"))?;
     ensure!(digest(&bytes) == request_digest, "worker request changed");
     let req: Request = serde_json::from_slice(&bytes)?;
@@ -427,7 +430,7 @@ pub fn worker_steps(job_id: u64, jobs: u64, request_digest: &str) -> Result<()> 
         req.job_id == job_id
             && req
                 .target
-                .starts_with(gc::root(&layout.data, &req.identity.revision.repo)),
+                .starts_with(gc::root(&data, &req.identity.revision.repo)),
         "invalid isolated target"
     );
     execute_in(&SandboxPaths::canonical(), &req, jobs)

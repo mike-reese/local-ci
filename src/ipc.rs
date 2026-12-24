@@ -4,16 +4,133 @@ use crate::{break_glass, gc, land, store, vcs};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const FRAME_BYTES: u64 = 1024 * 1024;
+const RECONCILE_FALLBACK_SECS: u64 = 60;
+const INOTIFY_REF_MASK: u32 =
+    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
+
+/// Linux `inotify` ref watcher for ADR-09 §4.2: watches each registered repository's
+/// `.git` (for `packed-refs` and `refs/heads` creation) and `.git/refs/heads` (for loose
+/// branch ref atomic renames/writes), sleeping via `poll(2)` with a safety fallback timeout.
+pub struct RefWatcher {
+    fd: OwnedFd,
+    repo_paths: Vec<PathBuf>,
+    watched_dirs: BTreeSet<PathBuf>,
+}
+
+impl RefWatcher {
+    pub fn for_paths(repo_paths: Vec<PathBuf>) -> Result<Self> {
+        let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        ensure!(
+            raw_fd >= 0,
+            "inotify_init1 failed: {}",
+            io::Error::last_os_error()
+        );
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut watcher = Self {
+            fd,
+            repo_paths,
+            watched_dirs: BTreeSet::new(),
+        };
+        watcher.arm_watches();
+        Ok(watcher)
+    }
+
+    pub fn arm_watches(&mut self) {
+        let paths = self.repo_paths.clone();
+        for repo_path in paths {
+            let Ok(common) = vcs::resolve_git_common_dir(&repo_path) else {
+                continue;
+            };
+            let heads = common.join("refs/heads");
+            for dir in [common, heads] {
+                if !dir.is_dir() || self.watched_dirs.contains(&dir) {
+                    continue;
+                }
+                let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                let wd = unsafe {
+                    libc::inotify_add_watch(self.fd.as_raw_fd(), c_path.as_ptr(), INOTIFY_REF_MASK)
+                };
+                if wd >= 0 {
+                    self.watched_dirs.insert(dir);
+                }
+            }
+        }
+    }
+
+    /// Block in `poll(2)` until an `inotify` event arrives (`Ok(true)`) or `timeout` elapses
+    /// (`Ok(false)`). Drains all queued inotify events and re-arms watches for any newly created
+    /// directories before returning.
+    pub fn wait_event(&mut self, timeout: Duration) -> Result<bool> {
+        self.arm_watches();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    if Instant::now() >= deadline {
+                        self.arm_watches();
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                return Err(err).context("poll on inotify fd failed");
+            }
+            if rc == 0 {
+                self.arm_watches();
+                return Ok(false);
+            }
+            if (pfd.revents & libc::POLLIN) != 0 {
+                self.drain_events();
+                self.arm_watches();
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                self.arm_watches();
+                return Ok(false);
+            }
+        }
+    }
+
+    fn drain_events(&self) {
+        #[repr(align(8))]
+        struct AlignedBuf([u8; 4096]);
+        let mut buf = AlignedBuf([0u8; 4096]);
+        loop {
+            let n =
+                unsafe { libc::read(self.fd.as_raw_fd(), buf.0.as_mut_ptr().cast(), buf.0.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    pub fn watched_count(&self) -> usize {
+        self.watched_dirs.len()
+    }
+}
 
 fn default_wait_timeout_ms() -> u64 {
     30_000
@@ -497,16 +614,45 @@ pub fn daemon(socket_override: Option<&Path>) -> Result<()> {
             }
         });
     }
+    let conveyor = engine.clone();
+    std::thread::spawn(move || {
+        conveyor.run_conveyor_loop();
+    });
+    let releaser = engine.clone();
+    std::thread::spawn(move || {
+        releaser.run_release_loop();
+    });
     let reconciler = engine.clone();
-    let reconcile_interval = std::env::var("LOCAL_CI_RECONCILE_INTERVAL_MS")
+    let fallback_timeout = std::env::var("LOCAL_CI_RECONCILE_INTERVAL_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(|ms| Duration::from_millis(ms.max(50)))
-        .unwrap_or_else(|| Duration::from_secs(5));
+        .unwrap_or_else(|| Duration::from_secs(RECONCILE_FALLBACK_SECS));
     std::thread::spawn(move || {
         let mut baselines = reconciler.snapshot_main_tips();
+        let repo_paths: Vec<PathBuf> = reconciler
+            .registry
+            .repos
+            .values()
+            .map(|r| r.path.clone())
+            .collect();
+        let mut watcher = match RefWatcher::for_paths(repo_paths) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("CI ref reconciler falling back to timer (inotify unavailable): {e:#}");
+                None
+            }
+        };
         while !reconciler.events.is_closed() {
-            std::thread::sleep(reconcile_interval);
+            match watcher.as_mut() {
+                Some(w) => {
+                    if let Err(e) = w.wait_event(fallback_timeout) {
+                        eprintln!("CI ref reconciler inotify wait warning: {e:#}");
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                None => std::thread::sleep(fallback_timeout),
+            }
             if reconciler.events.is_closed() {
                 break;
             }
@@ -706,5 +852,87 @@ impl Client {
         );
         out.sync_all()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/git")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn inotify_ref_watcher_wakes_within_500ms_on_main_update_and_packed_refs() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("watched-repo");
+        let missing = dir.path().join("not-created-yet");
+        fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-b", "main"]);
+        fs::write(repo.join("f.txt"), "v1\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "v1"]);
+
+        // Graceful handling of a non-existent repo path alongside a real watched repo.
+        let mut watcher = RefWatcher::for_paths(vec![repo.clone(), missing]).unwrap();
+        assert_eq!(watcher.watched_count(), 2);
+
+        // 1. Loose ref update (`refs/heads/main`) wakes well under 500ms (not waiting 60s).
+        let writer_repo = repo.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            fs::write(writer_repo.join("f.txt"), "v2\n").unwrap();
+            git(&writer_repo, &["add", "."]);
+            git(&writer_repo, &["commit", "-m", "v2"]);
+        });
+        let started = Instant::now();
+        let woke = watcher.wait_event(Duration::from_secs(60)).unwrap();
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+        assert!(
+            woke,
+            "inotify watcher should wake on refs/heads/main update"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "inotify wake took {:?}, expected < 500ms",
+            elapsed
+        );
+
+        // 2. Packed-refs update (`git pack-refs --all`) also wakes well under 500ms.
+        let writer_repo2 = repo.clone();
+        let handle2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            git(&writer_repo2, &["pack-refs", "--all"]);
+        });
+        let started2 = Instant::now();
+        let woke2 = watcher.wait_event(Duration::from_secs(60)).unwrap();
+        let elapsed2 = started2.elapsed();
+        handle2.join().unwrap();
+        assert!(woke2, "inotify watcher should wake on packed-refs update");
+        assert!(
+            elapsed2 < Duration::from_millis(500),
+            "inotify pack-refs wake took {:?}, expected < 500ms",
+            elapsed2
+        );
     }
 }

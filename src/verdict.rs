@@ -1,4 +1,6 @@
-use crate::config::{digest, hash_file, publish_evidence, root_owned, safe_rel_path, Repo};
+use crate::config::{
+    digest, hash_file, publish_evidence, root_owned, safe_rel_path, trusted_owned, Repo, TrustMode,
+};
 use crate::receipt::{lower_hex, Identity};
 use crate::runner::{steps, Request};
 use anyhow::{ensure, Context, Result};
@@ -26,9 +28,14 @@ pub struct Verification {
 
 impl Verification {
     pub fn validate(&self) -> Result<()> {
+        self.validate_for(TrustMode::current() == TrustMode::Root)
+    }
+
+    pub fn validate_for(&self, production: bool) -> Result<()> {
         safe_rel_path(&self.binary)?;
         ensure!(
-            self.compiler.starts_with("/usr")
+            self.compiler.is_absolute()
+                && (!production || self.compiler.starts_with("/usr"))
                 && self
                     .compiler
                     .components()
@@ -42,7 +49,7 @@ impl Verification {
     }
 
     pub fn compiler_hash(&self, production: bool) -> Result<String> {
-        self.validate()?;
+        self.validate_for(production)?;
         ensure!(
             self.compiler.canonicalize()? == self.compiler,
             "compiler must be a canonical executable"
@@ -52,6 +59,18 @@ impl Verification {
                 root_owned(parent, true)?;
             }
             root_owned(&self.compiler, false)?;
+        } else {
+            let expected_uid = rustix::process::geteuid().as_raw();
+            let is_trusted_usr = self.compiler.starts_with("/usr")
+                && root_owned(&self.compiler, false).is_ok()
+                && self
+                    .compiler
+                    .ancestors()
+                    .skip(1)
+                    .all(|parent| root_owned(parent, true).is_ok());
+            if !is_trusted_usr {
+                trusted_owned(&self.compiler, false, expected_uid)?;
+            }
         }
         let meta = self.compiler.symlink_metadata()?;
         ensure!(
@@ -402,4 +421,113 @@ pub fn check_binary(src: &Path, report: &Envelope, plan: &Plan, owner: u32) -> R
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tempfile::TempDir;
+
+    fn make_verification(compiler: PathBuf) -> Verification {
+        Verification {
+            compiler,
+            binary: "out/lifeos".into(),
+            stages: vec!["check".into(), "test".into()],
+        }
+    }
+
+    #[test]
+    fn rootless_user_mode_accepts_caller_owned_canonical_compiler_and_usr_compiler() {
+        let dir = TempDir::new().unwrap();
+        let toolchain = dir.path().join("toolchains/v0.0.19");
+        fs::create_dir_all(&toolchain).unwrap();
+        let blood = toolchain.join("blood").canonicalize().unwrap_or_else(|_| {
+            let p = toolchain.join("blood");
+            fs::write(&p, b"#!/bin/sh\nexit 0\n").unwrap();
+            p.canonicalize().unwrap()
+        });
+        fs::set_permissions(&blood, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let policy = make_verification(blood.clone());
+        // TrustMode::User (production = false) accepts caller-owned canonical executable
+        policy.validate_for(false).unwrap();
+        let hash = policy.compiler_hash(false).unwrap();
+        assert_eq!(hash.len(), 64);
+
+        // TrustMode::Root (production = true) rejects compiler outside /usr
+        assert!(policy.validate_for(true).is_err());
+        assert!(policy.compiler_hash(true).is_err());
+
+        // Root-owned /usr compiler also accepted in TrustMode::User
+        let usr_bin = PathBuf::from("/usr/bin/true").canonicalize().unwrap();
+        if usr_bin.starts_with("/usr") {
+            let usr_policy = make_verification(usr_bin);
+            usr_policy.validate_for(false).unwrap();
+            usr_policy.validate_for(true).unwrap();
+            assert_eq!(usr_policy.compiler_hash(false).unwrap().len(), 64);
+        }
+    }
+
+    #[test]
+    fn rootless_compiler_validation_rejects_relative_parent_nonexec_symlink_and_world_writable() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        // 1. Relative compiler path
+        let rel = make_verification(PathBuf::from("blood"));
+        assert!(rel.validate_for(false).is_err());
+        assert!(rel.compiler_hash(false).is_err());
+
+        // 2. Parent traversal `..`
+        let dotdot = make_verification(root.join("a/../blood"));
+        assert!(dotdot.validate_for(false).is_err());
+        assert!(dotdot.compiler_hash(false).is_err());
+
+        // 3. Non-executable regular file
+        let nonexec = root.join("nonexec-blood");
+        fs::write(&nonexec, b"not executable").unwrap();
+        fs::set_permissions(&nonexec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(make_verification(nonexec).compiler_hash(false).is_err());
+
+        // 4. World-writable executable
+        let world_writable = root.join("ww-blood");
+        fs::write(&world_writable, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(make_verification(world_writable)
+            .compiler_hash(false)
+            .is_err());
+
+        // 5. Group-writable executable
+        let group_writable = root.join("gw-blood");
+        fs::write(&group_writable, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&group_writable, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(make_verification(group_writable)
+            .compiler_hash(false)
+            .is_err());
+
+        // 6. Symlink (non-canonical path)
+        let real = root.join("real-blood");
+        fs::write(&real, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link-blood");
+        symlink(&real, &link).unwrap();
+        assert!(make_verification(link).compiler_hash(false).is_err());
+
+        // 7. Empty/duplicate stages or unsafe binary path
+        let dup_stages = Verification {
+            compiler: real.clone(),
+            binary: "out/lifeos".into(),
+            stages: vec!["check".into(), "check".into()],
+        };
+        assert!(dup_stages.validate_for(false).is_err());
+
+        let bad_binary = Verification {
+            compiler: real,
+            binary: "../escape".into(),
+            stages: vec!["check".into()],
+        };
+        assert!(bad_binary.validate_for(false).is_err());
+    }
 }

@@ -1,3 +1,4 @@
+mod planes;
 mod preparation;
 use crate::config::{
     atomic, digest, hash_file, publish_evidence, read_json, trusted_ancestor, trusted_owned,
@@ -496,6 +497,8 @@ pub struct Engine {
     admission: std::collections::BTreeMap<String, Mutex<()>>,
     ledger: Mutex<Ledger>,
     ready: Condvar,
+    conveyor_lock: Mutex<()>,
+    release_lock: Mutex<()>,
     pub store: Arc<crate::store::Store>,
     pub events: Arc<crate::store::EventBus>,
 }
@@ -551,7 +554,7 @@ impl Installation {
                 fetch.check_helper()?;
             }
             if let Some(policy) = &repo.verification {
-                policy.compiler_hash(true)?;
+                policy.compiler_hash(layout.mode == TrustMode::Root)?;
             }
             vcs::source_tip(repo, MAIN, Some(owner))?;
         }
@@ -727,6 +730,8 @@ impl Engine {
             ledger: Mutex::new(ledger),
             admission,
             ready: Condvar::new(),
+            conveyor_lock: Mutex::new(()),
+            release_lock: Mutex::new(()),
             store,
             events,
         };
@@ -916,7 +921,7 @@ impl Engine {
         let compiler = repo
             .verification
             .as_ref()
-            .map(|v| v.compiler_hash(self.owner.is_some()))
+            .map(|v| v.compiler_hash(self.owner.is_some() && self.trust_mode == TrustMode::Root))
             .transpose()?;
         Ok(digest(&serde_json::to_vec(&(
             verdict::ABI,

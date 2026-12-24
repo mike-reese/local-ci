@@ -217,7 +217,16 @@ pub(crate) fn prepare_for_worker(
                 .args(args),
         )?;
     }
-    sandbox_with_worker(layout, dir, &req.target, req.pnpm, Some(bin))
+    sandbox_with_worker(
+        layout,
+        dir,
+        &req.target,
+        req.pnpm,
+        Some(bin),
+        req.verification
+            .as_ref()
+            .map(|p| p.verification.compiler.as_path()),
+    )
 }
 
 #[cfg(test)]
@@ -252,7 +261,7 @@ pub(crate) fn sandbox(data: &Path, dir: &Path, target: &Path, pnpm: bool) -> Res
         socket: PathBuf::from(crate::config::SOCKET),
         bin: PathBuf::from(crate::config::BIN),
     };
-    Ok(sandbox_with_worker(&layout, dir, target, pnpm, None)?.0)
+    Ok(sandbox_with_worker(&layout, dir, target, pnpm, None, None)?.0)
 }
 
 fn sandbox_with_worker(
@@ -261,6 +270,7 @@ fn sandbox_with_worker(
     target: &Path,
     pnpm: bool,
     worker_bin: Option<&Path>,
+    verification_compiler: Option<&Path>,
 ) -> Result<(Command, PathBuf)> {
     let data = &layout.data;
     let paths = SandboxPaths::canonical();
@@ -299,6 +309,15 @@ fn sandbox_with_worker(
                 .arg(&tools_dir)
                 .arg(&tools_dir)
                 .env("LOCAL_CI_TOOLS_BIN", &tools_dir);
+        }
+    }
+    if let Some(compiler) = verification_compiler {
+        if !compiler.starts_with("/usr/")
+            && !compiler.starts_with("/bin/")
+            && !paths_overlap(compiler, data)
+            && !etc_roots.iter().any(|r| paths_overlap(compiler, r))
+        {
+            command.arg("--ro-bind").arg(compiler).arg(compiler);
         }
     }
     if data != Path::new(DATA) {

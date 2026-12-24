@@ -83,7 +83,7 @@ pub fn commit_message(path: &Path, sha: &str) -> Result<String> {
 }
 
 /// Resolve the Git common directory for a checkout or worktree by inspecting `.git` directly.
-fn resolve_git_common_dir(repo_path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_git_common_dir(repo_path: &Path) -> Result<PathBuf> {
     let dot_git = repo_path.join(".git");
     let git_dir = if dot_git.is_dir() {
         dot_git

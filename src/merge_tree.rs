@@ -227,6 +227,93 @@ fn overlaps(repo: &Git, opts: &MergeTree, moves: &[Move<'_>]) -> Result<BTreeSet
     Ok(paths)
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct MergeOutcome {
+    pub tree: Option<String>,
+    pub route: String,
+    pub paths: Vec<String>,
+    pub reason: Option<String>,
+}
+
+pub(crate) fn merge_three_way(
+    repo_path: &Path,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    rules: Option<&MergeConfig>,
+) -> Result<MergeOutcome> {
+    let repo = Git::open(repo_path)?;
+    repo.validate_commits([base, ours, theirs])?;
+    let out = repo
+        .command(&[
+            "merge-tree",
+            "--write-tree",
+            "--merge-base",
+            base,
+            "-z",
+            "--no-messages",
+            ours,
+            theirs,
+        ])
+        .output()?;
+    ensure!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "git merge-tree failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let Some((tree, records)) = std::str::from_utf8(&out.stdout)
+        .ok()
+        .and_then(|s| s.split_once('\0'))
+    else {
+        return Ok(MergeOutcome {
+            tree: None,
+            route: "neutral".to_owned(),
+            paths: Vec::new(),
+            reason: Some("unsupported merge output or path".to_owned()),
+        });
+    };
+    ensure!(lower_hex(tree, repo.width), "invalid tree object");
+    if out.status.success() {
+        ensure!(records.is_empty(), "unexpected conflict records");
+        return Ok(MergeOutcome {
+            tree: Some(tree.to_owned()),
+            route: "text".to_owned(),
+            paths: Vec::new(),
+            reason: None,
+        });
+    }
+    let paths: Vec<String> = records
+        .split_terminator('\0')
+        .filter_map(|s| s.split_once('\t').map(|(_, p)| p.to_owned()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let effective = match rules {
+        Some(cfg) => {
+            cfg.validate()?;
+            cfg.clone()
+        }
+        None => MergeConfig::default(),
+    };
+    let mut dummy = json!({});
+    match resolve_with_rules(
+        &repo, base, ours, theirs, tree, records, &effective, &mut dummy,
+    ) {
+        Ok(oid) => Ok(MergeOutcome {
+            tree: Some(oid),
+            route: "driver".to_owned(),
+            paths,
+            reason: None,
+        }),
+        Err(err) => Ok(MergeOutcome {
+            tree: None,
+            route: "neutral".to_owned(),
+            paths,
+            reason: Some(err.to_string()),
+        }),
+    }
+}
+
 impl MergeTree {
     pub(crate) fn run(self) -> Result<(Value, bool)> {
         let repo = Git::open(&self.repo)?;
@@ -300,19 +387,6 @@ impl MergeTree {
     }
 
     fn resolve(&self, repo: &Git, tree: &str, records: &str, result: &mut Value) -> Result<String> {
-        let conflicts = parse_conflicts(records, repo.width)?;
-        result["conflicts"] = json!(conflicts
-            .iter()
-            .map(|(path, st)| {
-                json!({
-                    "path": path,
-                    "mode": st.mode,
-                    "base": st.blobs[0],
-                    "ours": st.blobs[1],
-                    "theirs": st.blobs[2],
-                })
-            })
-            .collect::<Vec<_>>());
         let rules = match &self.drivers {
             Some(policy) => {
                 let raw = fs::read_to_string(repo.trusted(policy)?)?;
@@ -325,51 +399,84 @@ impl MergeTree {
             }
             None => MergeConfig::default(),
         };
-        let mut commands = BTreeMap::new();
-        for &path in conflicts.keys() {
-            commands.insert(path, build_driver_command(&rules, repo, path)?);
-        }
-
-        // Reject synthetic rename paths and stages that do not match the three input trees.
-        let mut args = vec![
-            "diff-tree",
-            "-r",
-            "--raw",
-            "--no-renames",
-            "--no-abbrev",
-            "--no-commit-id",
-            "-z",
-            "--stdin",
-            "--",
-        ];
-        args.extend(conflicts.keys().copied());
-        let pairs = format!(
-            "{} {}\n{} {}\n",
-            self.ours, self.base, self.theirs, self.base
-        );
-        let mut expected = String::new();
-        for side in [1, 2] {
-            for (path, file) in &conflicts {
-                expected.push_str(&format!(
-                    ":{} {} {} {} M\0{path}\0",
-                    file.mode, file.mode, file.blobs[0], file.blobs[side]
-                ));
-            }
-        }
-        ensure!(
-            repo.input(&args, pairs.as_bytes())? == expected.as_bytes(),
-            "conflict stages differ from input paths or modes"
-        );
-        let mut resolved_blobs: BTreeMap<&str, (&str, String)> = BTreeMap::new();
-        for (path, mut command) in commands {
-            let stages = &conflicts[path];
-            let blob = run_driver(repo, &mut command, stages)?;
-            resolved_blobs.insert(path, (stages.mode, blob));
-        }
-
-        // Reassemble resolved blobs purely via git ls-tree + git mktree (zero index touched).
-        reassemble_tree(repo, tree, &resolved_blobs)
+        resolve_with_rules(
+            repo,
+            &self.base,
+            &self.ours,
+            &self.theirs,
+            tree,
+            records,
+            &rules,
+            result,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_with_rules(
+    repo: &Git,
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    tree: &str,
+    records: &str,
+    rules: &MergeConfig,
+    result: &mut Value,
+) -> Result<String> {
+    let conflicts = parse_conflicts(records, repo.width)?;
+    result["conflicts"] = json!(conflicts
+        .iter()
+        .map(|(path, st)| {
+            json!({
+                "path": path,
+                "mode": st.mode,
+                "base": st.blobs[0],
+                "ours": st.blobs[1],
+                "theirs": st.blobs[2],
+            })
+        })
+        .collect::<Vec<_>>());
+    let mut commands = BTreeMap::new();
+    for &path in conflicts.keys() {
+        commands.insert(path, build_driver_command(rules, repo, path)?);
+    }
+
+    // Reject synthetic rename paths and stages that do not match the three input trees.
+    let mut args = vec![
+        "diff-tree",
+        "-r",
+        "--raw",
+        "--no-renames",
+        "--no-abbrev",
+        "--no-commit-id",
+        "-z",
+        "--stdin",
+        "--",
+    ];
+    args.extend(conflicts.keys().copied());
+    let pairs = format!("{ours} {base}\n{theirs} {base}\n");
+    let mut expected = String::new();
+    for side in [1, 2] {
+        for (path, file) in &conflicts {
+            expected.push_str(&format!(
+                ":{} {} {} {} M\0{path}\0",
+                file.mode, file.mode, file.blobs[0], file.blobs[side]
+            ));
+        }
+    }
+    ensure!(
+        repo.input(&args, pairs.as_bytes())? == expected.as_bytes(),
+        "conflict stages differ from input paths or modes"
+    );
+    let mut resolved_blobs: BTreeMap<&str, (&str, String)> = BTreeMap::new();
+    for (path, mut command) in commands {
+        let stages = &conflicts[path];
+        let blob = run_driver(repo, &mut command, stages)?;
+        resolved_blobs.insert(path, (stages.mode, blob));
+    }
+
+    // Reassemble resolved blobs purely via git ls-tree + git mktree (zero index touched).
+    reassemble_tree(repo, tree, &resolved_blobs)
 }
 
 fn parse_conflicts(records: &str, width: usize) -> Result<BTreeMap<&str, Stages<'_>>> {

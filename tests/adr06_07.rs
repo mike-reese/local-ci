@@ -1,12 +1,14 @@
-use local_ci::config::{ArtifactSpec, DeployRules, Registry, Repo};
+use local_ci::config::{ArtifactSpec, DeployRules, PublishConfig, Registry, Repo, TrustMode, MAIN};
+use local_ci::engine::Engine;
 use local_ci::land::{
     self, advance_release, mark_landed, LandCancelArgs, LandSubmitArgs, ReleaseAdvance,
 };
 use local_ci::store::{
     contract_sha256_v1, export_contract, LeaseState, Plane1State, Plane2State, ReceiptIndexInput,
-    StageSpanInput, Store, StoreReadOnly, MACHINE_PLANE1, RING_30D_MS,
+    StageSpanInput, Store, StoreReadOnly, MACHINE_PLANE1, MACHINE_PLANE2, RING_30D_MS,
 };
 use local_ci::wt::{self, WtGcArgs, WtNewArgs};
+use ring::signature::Ed25519KeyPair;
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1098,4 +1100,659 @@ fn cli_contract_export_and_land_wt_roundtrip() {
     let removed = run_cli(&["wt", "rm", "cli-slug", "--repo", "cli-repo"]);
     assert_eq!(removed["ok"], true);
     assert_eq!(removed["lease"]["state"], "reaped");
+}
+
+fn make_test_engine(data_dir: &Path, etc_dir: &Path, registry: Registry) -> Engine {
+    fs::create_dir_all(data_dir).unwrap();
+    fs::create_dir_all(etc_dir).unwrap();
+    let key = Ed25519KeyPair::from_seed_unchecked(&[42u8; 32]).unwrap();
+    Engine::open_configured(
+        data_dir,
+        etc_dir.to_path_buf(),
+        PathBuf::from("/usr/bin/true"),
+        TrustMode::User,
+        registry,
+        key,
+        Vec::new(),
+        None,
+        rustix::process::geteuid().as_raw(),
+        "a".repeat(64),
+    )
+    .unwrap()
+}
+
+#[test]
+fn plane1_conveyor_merges_verifies_lands_two_disjoint_branches_via_cas_and_records_receipts() {
+    let dir = TempDir::new().unwrap();
+    let repo_dir = dir.path().join("demo");
+    let wt_a = dir.path().join("wt-a");
+    let wt_b = dir.path().join("wt-b");
+    let base_sha = init_repo(&repo_dir);
+
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-a",
+            wt_a.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_a.join("alpha.txt"), "hello alpha\n").unwrap();
+    git(&wt_a, &["add", "alpha.txt"]);
+    git(&wt_a, &["commit", "-m", "add alpha"]);
+
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-b",
+            wt_b.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_b.join("beta.txt"), "hello beta\n").unwrap();
+    git(&wt_b, &["add", "beta.txt"]);
+    git(&wt_b, &["commit", "-m", "add beta"]);
+
+    let landed_log = dir.path().join("on_landed.log");
+    let mut reg = make_registry("demo", repo_dir.clone(), false);
+    {
+        let r = reg.repos.get_mut("demo").unwrap();
+        // Verify candidate tree contains both files or valid repo state.
+        r.check = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "test -f README.md && (test -f alpha.txt || test -f beta.txt)".into(),
+        ];
+        r.on_landed = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "printf '%s\\n' \"$LOCAL_CI_SUBMISSION_ID:$LOCAL_CI_TERMINAL_SHA\" >> '{}'",
+                landed_log.display()
+            ),
+        ];
+    }
+
+    let engine = make_test_engine(&dir.path().join("data"), &dir.path().join("etc"), reg);
+
+    let sub_a = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt_a.to_string_lossy().into_owned(),
+            task: Some("task_a".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: r#"{"summary":"alpha"}"#.into(),
+        })
+        .unwrap();
+    let sub_a_id = sub_a["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let sub_b = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt_b.to_string_lossy().into_owned(),
+            task: Some("task_b".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: r#"{"summary":"beta"}"#.into(),
+        })
+        .unwrap();
+    let sub_b_id = sub_b["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = engine.process_pending_submissions().unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["waves_landed"].as_array().unwrap().len(), 1);
+    let landed_sha = out["waves_landed"][0]["head_sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(landed_sha, base_sha);
+
+    // refs/heads/main advanced via CAS and contains BOTH disjoint files!
+    assert_eq!(git(&repo_dir, &["rev-parse", MAIN]), landed_sha);
+    assert_eq!(
+        git(&repo_dir, &["show", &format!("{landed_sha}:alpha.txt")]),
+        "hello alpha"
+    );
+    assert_eq!(
+        git(&repo_dir, &["show", &format!("{landed_sha}:beta.txt")]),
+        "hello beta"
+    );
+
+    // Submissions marked landed via mark_landed (on_landed hook fired for both).
+    let ro = engine.store.open_readonly().unwrap();
+    let row_a = ro.get_submission(&sub_a_id).unwrap().unwrap();
+    let row_b = ro.get_submission(&sub_b_id).unwrap().unwrap();
+    assert_eq!(row_a.state, Plane1State::Landed);
+    assert_eq!(row_b.state, Plane1State::Landed);
+    assert_eq!(row_a.terminal_sha.as_deref(), Some(landed_sha.as_str()));
+    assert_eq!(row_b.terminal_sha.as_deref(), Some(landed_sha.as_str()));
+    assert!(row_a.wave_id.is_some());
+    assert_eq!(row_a.wave_id, row_b.wave_id);
+    let hook_lines: Vec<String> = fs::read_to_string(&landed_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(hook_lines.len(), 2);
+
+    // Waves, v1_ci_receipt, v1_delivery_stage_span, and wave.landed outbox are all populated!
+    let waves = ro.list_waves(Some("demo")).unwrap();
+    assert_eq!(waves.len(), 1);
+    assert_eq!(waves[0].state, "landed");
+    assert_eq!(waves[0].head_sha.as_deref(), Some(landed_sha.as_str()));
+
+    let raw = Connection::open(engine.store.path()).unwrap();
+    let receipt_count: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM v1_ci_receipt WHERE repository = 'demo' AND git_sha = ?1 AND verdict = 'passed'",
+            params![&landed_sha],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(receipt_count, 1);
+
+    let span_count: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM v1_delivery_stage_span WHERE repository = 'demo' AND machine_id = ?1 AND wave_id = ?2",
+            params![MACHINE_PLANE1, &waves[0].wave_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        span_count >= 3,
+        "expected integrating/verifying/publishing spans, got {span_count}"
+    );
+
+    let events = ro.events_since(0, false, 128).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.event_kind == "wave.landed" && e.payload["head_sha"] == landed_sha));
+
+    // Cryptographic Plane 2 release verification accepts the conveyor-signed receipt!
+    engine.verify_plane2_release("demo", &landed_sha).unwrap();
+}
+
+#[test]
+fn plane1_conveyor_binary_splits_passing_and_failing_branches_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let repo_dir = dir.path().join("split-repo");
+    let wt_good = dir.path().join("wt-good");
+    let wt_bad = dir.path().join("wt-bad");
+    init_repo(&repo_dir);
+
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-good",
+            wt_good.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_good.join("good.txt"), "healthy\n").unwrap();
+    git(&wt_good, &["add", "good.txt"]);
+    git(&wt_good, &["commit", "-m", "good branch"]);
+
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-bad",
+            wt_bad.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_bad.join("POISON.txt"), "broken\n").unwrap();
+    git(&wt_bad, &["add", "POISON.txt"]);
+    git(&wt_bad, &["commit", "-m", "bad branch"]);
+
+    let mut reg = make_registry("split-repo", repo_dir.clone(), false);
+    // Reject any tree containing POISON.txt!
+    reg.repos.get_mut("split-repo").unwrap().check =
+        vec!["/bin/sh".into(), "-c".into(), "test ! -f POISON.txt".into()];
+
+    let engine = make_test_engine(&dir.path().join("data"), &dir.path().join("etc"), reg);
+
+    let sub_good = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt_good.to_string_lossy().into_owned(),
+            task: Some("t_good".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: "{}".into(),
+        })
+        .unwrap();
+    let good_id = sub_good["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let sub_bad = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt_bad.to_string_lossy().into_owned(),
+            task: Some("t_bad".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: "{}".into(),
+        })
+        .unwrap();
+    let bad_id = sub_bad["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = engine.process_pending_submissions().unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["splits"], 1);
+    assert_eq!(out["waves_landed"].as_array().unwrap().len(), 1);
+    assert_eq!(out["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(out["failed"][0]["submission_id"], bad_id);
+
+    let ro = engine.store.open_readonly().unwrap();
+    let good_row = ro.get_submission(&good_id).unwrap().unwrap();
+    let bad_row = ro.get_submission(&bad_id).unwrap().unwrap();
+    assert_eq!(good_row.state, Plane1State::Landed);
+    assert_eq!(bad_row.state, Plane1State::Quarantined);
+    assert!(
+        bad_row.reason.contains("verification failed"),
+        "unexpected failure reason: {}",
+        bad_row.reason
+    );
+
+    // main contains good.txt and does NOT contain POISON.txt!
+    let tip = git(&repo_dir, &["rev-parse", MAIN]);
+    assert_eq!(
+        git(&repo_dir, &["show", &format!("{tip}:good.txt")]),
+        "healthy"
+    );
+    let poison_check = Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(&repo_dir)
+        .args(["cat-file", "-e", &format!("{tip}:POISON.txt")])
+        .output()
+        .unwrap();
+    assert!(!poison_check.status.success());
+
+    // Parent wave marked "split", one child "landed", one child "failed".
+    let waves = ro.list_waves(Some("split-repo")).unwrap();
+    assert_eq!(waves.len(), 3);
+    assert!(waves.iter().any(|w| w.state == "split"));
+    assert!(waves.iter().any(|w| w.state == "landed"));
+    assert!(waves.iter().any(|w| w.state == "failed"));
+}
+
+#[test]
+fn plane2_coalesces_multiple_landed_waves_into_one_live_release_with_spans() {
+    let dir = TempDir::new().unwrap();
+    let repo_dir = dir.path().join("p2-app");
+    let wt1 = dir.path().join("wt1");
+    let wt2 = dir.path().join("wt2");
+    init_repo(&repo_dir);
+
+    let deploy_log = dir.path().join("deploy.log");
+    let mut reg = make_registry("p2-app", repo_dir.clone(), false);
+    {
+        let r = reg.repos.get_mut("p2-app").unwrap();
+        r.publish = Some(PublishConfig {
+            dirs: vec![".".into()],
+            required_files: vec![],
+            preview_cmd: vec![],
+            production_cmd: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!(
+                    "printf '%s:%s\\n' \"$LOCAL_CI_RELEASE_ID\" \"$LOCAL_CI_TARGET_SHA\" >> '{}'",
+                    deploy_log.display()
+                ),
+            ],
+            env_file: None,
+        });
+    }
+    let engine = make_test_engine(&dir.path().join("data"), &dir.path().join("etc"), reg);
+
+    // Wave 1 lands.
+    git(
+        &repo_dir,
+        &["worktree", "add", "-b", "w1", wt1.to_str().unwrap(), "main"],
+    );
+    fs::write(wt1.join("w1.txt"), "wave1\n").unwrap();
+    git(&wt1, &["add", "w1.txt"]);
+    git(&wt1, &["commit", "-m", "wave1"]);
+    let s1 = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt1.to_string_lossy().into_owned(),
+            task: Some("t_w1".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: "{}".into(),
+        })
+        .unwrap();
+    let s1_id = s1["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    engine.process_pending_submissions().unwrap();
+
+    // Wave 2 lands BEFORE Plane 2 runs -> both waves should coalesce into ONE release!
+    git(
+        &repo_dir,
+        &["worktree", "add", "-b", "w2", wt2.to_str().unwrap(), "main"],
+    );
+    fs::write(wt2.join("w2.txt"), "wave2\n").unwrap();
+    git(&wt2, &["add", "w2.txt"]);
+    git(&wt2, &["commit", "-m", "wave2"]);
+    let s2 = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt2.to_string_lossy().into_owned(),
+            task: Some("t_w2".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: "{}".into(),
+        })
+        .unwrap();
+    let s2_id = s2["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    engine.process_pending_submissions().unwrap();
+    let latest_tip = git(&repo_dir, &["rev-parse", MAIN]);
+
+    // Run Plane 2 once -> coalesces both landed waves into a single Live release!
+    let rel_out = engine.process_pending_releases().unwrap();
+    assert_eq!(rel_out["ok"], true);
+    assert_eq!(rel_out["releases_live"].as_array().unwrap().len(), 1);
+    let release_id = rel_out["releases_live"][0]["release_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(rel_out["releases_live"][0]["coalesced_diff_count"], 2);
+    assert_eq!(rel_out["releases_live"][0]["target_sha"], latest_tip);
+
+    let ro = engine.store.open_readonly().unwrap();
+    let releases = ro.list_releases(Some("p2-app")).unwrap();
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0].release_id, release_id);
+    assert_eq!(releases[0].stage, Plane2State::Live);
+    assert_eq!(releases[0].coalesced_diff_count, 2);
+    assert!(releases[0].activated_ms.is_some());
+
+    // Both coalesced submissions marked deploy_state == "live".
+    assert_eq!(
+        ro.get_submission(&s1_id)
+            .unwrap()
+            .unwrap()
+            .deploy_state
+            .as_deref(),
+        Some("live")
+    );
+    assert_eq!(
+        ro.get_submission(&s2_id)
+            .unwrap()
+            .unwrap()
+            .deploy_state
+            .as_deref(),
+        Some("live")
+    );
+
+    // Publish adapter ran exactly ONCE for the coalesced release!
+    let log_lines: Vec<String> = fs::read_to_string(&deploy_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(log_lines, vec![format!("{release_id}:{latest_tip}")]);
+
+    // v1_delivery_stage_span contains ci.plane2_release rows with non-null release_id!
+    let raw = Connection::open(engine.store.path()).unwrap();
+    let p2_spans: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM v1_delivery_stage_span
+              WHERE repository = 'p2-app'
+                AND machine_id = ?1
+                AND release_id = ?2",
+            params![MACHINE_PLANE2, &release_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        p2_spans >= 6,
+        "expected coalescing..live Plane 2 spans, got {p2_spans}"
+    );
+
+    // Running Plane 2 again is a clean no-op (zero extra releases).
+    let noop = engine.process_pending_releases().unwrap();
+    assert!(noop["releases_live"].as_array().unwrap().is_empty());
+    assert_eq!(ro.list_releases(Some("p2-app")).unwrap().len(), 1);
+}
+
+#[test]
+fn plane2_consecutive_adapter_failures_revert_and_trip_release_breaker() {
+    let dir = TempDir::new().unwrap();
+    let repo_dir = dir.path().join("p2-fail");
+    init_repo(&repo_dir);
+
+    let mut reg = make_registry("p2-fail", repo_dir.clone(), false);
+    reg.repos.get_mut("p2-fail").unwrap().publish = Some(PublishConfig {
+        dirs: vec![".".into()],
+        required_files: vec![],
+        preview_cmd: vec![],
+        production_cmd: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo 'deploy healthcheck failed' >&2; exit 1".into(),
+        ],
+        env_file: None,
+    });
+    let engine = make_test_engine(&dir.path().join("data"), &dir.path().join("etc"), reg);
+
+    // Helper: create a branch worktree, commit a unique file, submit, and land via Plane 1.
+    let land_branch = |slug: &str, file: &str| {
+        let wt = dir.path().join(slug);
+        git(
+            &repo_dir,
+            &["worktree", "add", "-b", slug, wt.to_str().unwrap(), "main"],
+        );
+        fs::write(wt.join(file), format!("{slug}\n")).unwrap();
+        git(&wt, &["add", file]);
+        git(&wt, &["commit", "-m", slug]);
+        engine
+            .land_submit(&LandSubmitArgs {
+                repo: wt.to_string_lossy().into_owned(),
+                task: Some(format!("t_{slug}")),
+                fixes_breaker: None,
+                repair_of: None,
+                intent_json: "{}".into(),
+            })
+            .unwrap();
+        engine.process_pending_submissions().unwrap();
+    };
+
+    // Failure #1 -> transitions to Reverted, breaker not yet tripped (threshold = 2).
+    land_branch("b1", "f1.txt");
+    let r1 = engine.process_pending_releases().unwrap();
+    assert_eq!(r1["releases_reverted"].as_array().unwrap().len(), 1);
+    assert_eq!(r1["releases_reverted"][0]["consecutive_failures"], 1);
+    assert!(r1["releases_reverted"][0]["tripped_breaker_id"].is_null());
+
+    let ro = engine.store.open_readonly().unwrap();
+    assert!(ro.list_breakers(Some("p2-fail"), true).unwrap().is_empty());
+
+    // Failure #2 -> transitions to Reverted AND trips release_breaker!
+    land_branch("b2", "f2.txt");
+    let r2 = engine.process_pending_releases().unwrap();
+    assert_eq!(r2["releases_reverted"].as_array().unwrap().len(), 1);
+    assert_eq!(r2["releases_reverted"][0]["consecutive_failures"], 2);
+    let breaker_id = r2["releases_reverted"][0]["tripped_breaker_id"]
+        .as_str()
+        .expect("expected release_breaker to trip on 2nd consecutive failure")
+        .to_owned();
+
+    let breakers = ro.list_breakers(Some("p2-fail"), true).unwrap();
+    assert_eq!(breakers.len(), 1);
+    assert_eq!(breakers[0].breaker_id, breaker_id);
+
+    let releases = ro.list_releases(Some("p2-fail")).unwrap();
+    assert_eq!(releases.len(), 2);
+    assert!(releases
+        .iter()
+        .all(|r| r.stage == Plane2State::Reverted && r.auto_reverted));
+
+    // A disjoint 3rd landed submission is held cleanly by the open release_breaker without thrashing!
+    land_branch("b3", "unrelated.txt");
+    let r3 = engine.process_pending_releases().unwrap();
+    assert!(r3["releases_live"].as_array().unwrap().is_empty());
+    assert!(r3["releases_reverted"].as_array().unwrap().is_empty());
+    assert_eq!(r3["held_by_breaker"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        r3["held_by_breaker"][0]["breaker_ids"][0].as_str(),
+        Some(breaker_id.as_str())
+    );
+    // Still only 2 releases in DB (zero thrashing while breaker is tripped!).
+    assert_eq!(ro.list_releases(Some("p2-fail")).unwrap().len(), 2);
+}
+
+#[test]
+fn plane1_conveyor_quarantines_unresolvable_conflict_with_paths_and_lands_clean_sibling() {
+    let dir = TempDir::new().unwrap();
+    let repo_dir = dir.path().join("conflict-repo");
+    let wt_a = dir.path().join("wt-a");
+    let wt_b = dir.path().join("wt-b");
+    let wt_c = dir.path().join("wt-c");
+    init_repo(&repo_dir);
+
+    // Branch A modifies README.md line 1.
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-a",
+            wt_a.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_a.join("README.md"), "branch-a\n").unwrap();
+    git(&wt_a, &["add", "README.md"]);
+    git(&wt_a, &["commit", "-m", "edit readme a"]);
+
+    // Branch B modifies README.md line 1 differently -> unresolvable conflict on .md!
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-b",
+            wt_b.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_b.join("README.md"), "branch-b\n").unwrap();
+    git(&wt_b, &["add", "README.md"]);
+    git(&wt_b, &["commit", "-m", "edit readme b"]);
+
+    // Branch C is completely disjoint.
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "br-c",
+            wt_c.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt_c.join("clean.txt"), "clean\n").unwrap();
+    git(&wt_c, &["add", "clean.txt"]);
+    git(&wt_c, &["commit", "-m", "add clean"]);
+
+    let reg = make_registry("conflict-repo", repo_dir.clone(), false);
+    let engine = make_test_engine(&dir.path().join("data"), &dir.path().join("etc"), reg);
+
+    let sub_a = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt_a.to_string_lossy().into_owned(),
+            task: Some("ta".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: "{}".into(),
+        })
+        .unwrap()["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sub_b = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt_b.to_string_lossy().into_owned(),
+            task: Some("tb".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: "{}".into(),
+        })
+        .unwrap()["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sub_c = engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt_c.to_string_lossy().into_owned(),
+            task: Some("tc".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: "{}".into(),
+        })
+        .unwrap()["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let out = engine.process_pending_submissions().unwrap();
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(out["conflicts"][0]["submission_id"], sub_b);
+    assert_eq!(out["waves_landed"].as_array().unwrap().len(), 1);
+
+    let ro = engine.store.open_readonly().unwrap();
+    assert_eq!(
+        ro.get_submission(&sub_a).unwrap().unwrap().state,
+        Plane1State::Landed
+    );
+    assert_eq!(
+        ro.get_submission(&sub_c).unwrap().unwrap().state,
+        Plane1State::Landed
+    );
+    let row_b = ro.get_submission(&sub_b).unwrap().unwrap();
+    assert_eq!(row_b.state, Plane1State::Quarantined);
+    assert!(
+        row_b.reason.starts_with("conflict:") && row_b.reason.contains("README.md"),
+        "expected structured conflict path in reason: {}",
+        row_b.reason
+    );
+
+    let tip = git(&repo_dir, &["rev-parse", MAIN]);
+    assert_eq!(
+        git(&repo_dir, &["show", &format!("{tip}:README.md")]),
+        "branch-a"
+    );
+    assert_eq!(
+        git(&repo_dir, &["show", &format!("{tip}:clean.txt")]),
+        "clean"
+    );
 }

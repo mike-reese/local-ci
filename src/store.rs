@@ -833,6 +833,17 @@ impl EventBus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaveRow {
+    pub wave_id: String,
+    pub repo: String,
+    pub base_sha: String,
+    pub head_sha: Option<String>,
+    pub state: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmissionRow {
     pub submission_id: String,
     pub repo: String,
@@ -1244,6 +1255,20 @@ fn parse_breaker(row: &rusqlite::Row<'_>) -> rusqlite::Result<BreakerRow> {
     })
 }
 
+fn parse_wave(row: &rusqlite::Row<'_>) -> rusqlite::Result<WaveRow> {
+    Ok(WaveRow {
+        wave_id: row.get(0)?,
+        repo: row.get(1)?,
+        base_sha: row.get(2)?,
+        head_sha: row.get(3)?,
+        state: row.get(4)?,
+        created_ms: row.get::<_, i64>(5)? as u64,
+        updated_ms: row.get::<_, i64>(6)? as u64,
+    })
+}
+
+const WAVE_COLS: &str = "wave_id, repo, base_sha, head_sha, state, created_ms, updated_ms";
+
 const SUBMISSION_COLS: &str = "\
 submission_id, repo, state, supersedes_id, repair_of_id, fixes_breaker_id, task_id, branch, \
 worktree_path, base_sha, head_sha, pin_ref, terminal_sha, wave_id, deploy_state, intent_json, \
@@ -1346,6 +1371,90 @@ impl StoreReadOnly {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    pub fn list_waves(&self, repo: Option<&str>) -> Result<Vec<WaveRow>> {
+        let mut out = Vec::new();
+        if let Some(repo) = repo {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {WAVE_COLS} FROM waves WHERE repo = ?1 ORDER BY created_ms ASC, wave_id ASC"
+            ))?;
+            let rows = stmt.query_map(params![repo], parse_wave)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {WAVE_COLS} FROM waves ORDER BY created_ms ASC, wave_id ASC"
+            ))?;
+            let rows = stmt.query_map([], parse_wave)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_queued_submissions(&self, repo: &str) -> Result<Vec<SubmissionRow>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SUBMISSION_COLS} FROM submissions
+              WHERE repo = ?1 AND state = 'queued'
+              ORDER BY created_ms ASC, submission_id ASC"
+        ))?;
+        let rows = stmt.query_map(params![repo], parse_submission)?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_pending_release_submissions(&self, repo: &str) -> Result<Vec<SubmissionRow>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SUBMISSION_COLS} FROM submissions
+              WHERE repo = ?1
+                AND state = 'landed'
+                AND COALESCE(deploy_state, 'pending') NOT IN ('live', 'reverted')
+              ORDER BY updated_ms ASC, submission_id ASC"
+        ))?;
+        let rows = stmt.query_map(params![repo], parse_submission)?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn latest_live_release(&self, repo: &str) -> Result<Option<ReleaseRow>> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {RELEASE_COLS} FROM releases
+                      WHERE repo = ?1 AND stage = 'live'
+                      ORDER BY COALESCE(activated_ms, updated_ms) DESC, rowid DESC
+                      LIMIT 1"
+                ),
+                params![repo],
+                parse_release,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn consecutive_release_failures(&self, repo: &str) -> Result<usize> {
+        let mut stmt = self.conn.prepare(
+            "SELECT stage FROM releases WHERE repo = ?1 ORDER BY started_ms DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map(params![repo], |r| r.get::<_, String>(0))?;
+        let mut count = 0usize;
+        for row in rows {
+            match row?.as_str() {
+                "reverted" | "failed" => count += 1,
+                "live" => break,
+                _ => {}
+            }
+        }
+        Ok(count)
     }
 
     pub fn list_leases(&self, repo: Option<&str>) -> Result<Vec<LeaseRow>> {
@@ -1973,6 +2082,77 @@ impl Store {
         )?;
         tx.commit()?;
         Ok((row, seq))
+    }
+
+    pub fn create_wave(
+        &self,
+        wave_id: &str,
+        repo: &str,
+        base_sha: &str,
+        state: &str,
+        submission_ids: &[String],
+    ) -> Result<WaveRow> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO waves (wave_id, repo, base_sha, head_sha, state, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?5)",
+            params![wave_id, repo, base_sha, state, ts as i64],
+        )?;
+        for sub_id in submission_ids {
+            tx.execute(
+                "UPDATE submissions SET wave_id = ?1, updated_ms = ?2 WHERE submission_id = ?3",
+                params![wave_id, ts as i64, sub_id],
+            )?;
+            tx.execute(
+                "UPDATE leases SET wave_id = ?1, updated_ms = ?2 WHERE diff_id = ?3",
+                params![wave_id, ts as i64, sub_id],
+            )?;
+        }
+        let row = tx.query_row(
+            &format!("SELECT {WAVE_COLS} FROM waves WHERE wave_id = ?1"),
+            params![wave_id],
+            parse_wave,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn update_wave(
+        &self,
+        wave_id: &str,
+        state: &str,
+        head_sha: Option<&str>,
+    ) -> Result<WaveRow> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE waves
+                SET state = ?1, head_sha = COALESCE(?2, head_sha), updated_ms = ?3
+              WHERE wave_id = ?4",
+            params![state, head_sha, ts as i64, wave_id],
+        )?;
+        let row = tx.query_row(
+            &format!("SELECT {WAVE_COLS} FROM waves WHERE wave_id = ?1"),
+            params![wave_id],
+            parse_wave,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn update_release_summary(&self, release_id: &str, summary_json: &str) -> Result<()> {
+        let ts = now_ms();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE releases
+                SET plane2_stage_summary_json = ?1, updated_ms = ?2
+              WHERE release_id = ?3",
+            params![summary_json, ts as i64, release_id],
+        )?;
+        Ok(())
     }
 
     pub fn create_release(

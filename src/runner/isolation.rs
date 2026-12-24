@@ -108,7 +108,7 @@ fn namespace(dir: &Path, target: &Path, phase: Phase) -> Result<Command> {
     }
     command
         .args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run"])
-        .args(["--remount-ro", "/run"])
+        .args(["--dir", "/run/systemd", "--remount-ro", "/run"])
         .arg("--tmpfs")
         .arg(targets)
         .arg("--remount-ro")

@@ -23,6 +23,150 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommitProvenance {
+    pub author_provenance_json: Option<String>,
+    pub integrator_provenance_json: Option<String>,
+    pub provenance_status: String,
+}
+
+impl CommitProvenance {
+    fn unknown() -> Self {
+        Self {
+            author_provenance_json: None,
+            integrator_provenance_json: None,
+            provenance_status: "unknown".to_owned(),
+        }
+    }
+}
+
+fn parse_trailer_line(line: &str) -> Option<(String, &str)> {
+    let (raw_key, raw_val) = line.split_once(':')?;
+    if raw_key.is_empty()
+        || !raw_key.as_bytes()[0].is_ascii_alphabetic()
+        || !raw_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    let val = raw_val.trim();
+    if val.is_empty() {
+        return None;
+    }
+    Some((raw_key.to_ascii_lowercase(), val))
+}
+
+pub(crate) fn parse_commit_provenance(message: &str) -> CommitProvenance {
+    let mut lines: Vec<&str> = message.lines().collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.len() <= 1 {
+        return CommitProvenance::unknown();
+    }
+    let mut para_start = lines.len() - 1;
+    while para_start > 0 && !lines[para_start - 1].trim().is_empty() {
+        para_start -= 1;
+    }
+    if para_start == 0 {
+        return CommitProvenance::unknown();
+    }
+
+    let mut trailers = Vec::new();
+    for &line in lines[para_start..].iter().rev() {
+        match parse_trailer_line(line) {
+            Some(pair) => trailers.push(pair),
+            None => break,
+        }
+    }
+    if trailers.is_empty() {
+        return CommitProvenance::unknown();
+    }
+
+    let mut author = BTreeMap::<&'static str, String>::new();
+    let mut integrator = BTreeMap::<&'static str, String>::new();
+    for (key, value) in trailers {
+        match key.as_str() {
+            "author-agent" => {
+                author.entry("agent").or_insert_with(|| value.to_owned());
+            }
+            "author-model" => {
+                author.insert("model", value.to_owned());
+            }
+            "model" => {
+                author.entry("model").or_insert_with(|| value.to_owned());
+            }
+            "harness" => {
+                author.entry("harness").or_insert_with(|| value.to_owned());
+                author.entry("agent").or_insert_with(|| value.to_owned());
+            }
+            "session" => {
+                author.entry("session").or_insert_with(|| value.to_owned());
+            }
+            "parent-session" => {
+                author
+                    .entry("parent_session")
+                    .or_insert_with(|| value.to_owned());
+            }
+            "actor-kind" => {
+                author
+                    .entry("actor_kind")
+                    .or_insert_with(|| value.to_owned());
+            }
+            "agent-role" => {
+                author
+                    .entry("agent_role")
+                    .or_insert_with(|| value.to_owned());
+            }
+            "task" => {
+                author.entry("task").or_insert_with(|| value.to_owned());
+            }
+            "project" => {
+                author.entry("project").or_insert_with(|| value.to_owned());
+            }
+            "integrator-agent" => {
+                integrator
+                    .entry("agent")
+                    .or_insert_with(|| value.to_owned());
+            }
+            "integrator-model" => {
+                integrator
+                    .entry("model")
+                    .or_insert_with(|| value.to_owned());
+            }
+            "integrator-session" => {
+                integrator
+                    .entry("session")
+                    .or_insert_with(|| value.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let author_provenance_json = if author.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&author).ok()
+    };
+    let integrator_provenance_json = if integrator.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&integrator).ok()
+    };
+    let provenance_status = if author_provenance_json.is_some() {
+        "trailer".to_owned()
+    } else {
+        "unknown".to_owned()
+    };
+
+    CommitProvenance {
+        author_provenance_json,
+        integrator_provenance_json,
+        provenance_status,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
@@ -1490,6 +1634,27 @@ impl Engine {
         self.finish_verified(job, result, None)
     }
 
+    fn resolve_diff_context(&self, repo: &str, git_sha: &str) -> (String, Option<String>) {
+        match self.store.find_submission_for_sha(repo, git_sha) {
+            Ok(Some((sub_id, wave_id))) if !sub_id.trim().is_empty() => (sub_id, wave_id),
+            _ => (format!("sha:{git_sha}"), None),
+        }
+    }
+
+    fn read_commit_provenance(&self, repo: &str, sha: &str) -> CommitProvenance {
+        let mirror = vcs::mirror_path(&self.data, repo);
+        let msg = vcs::commit_message(&mirror, sha).ok().or_else(|| {
+            self.registry
+                .repo(repo)
+                .ok()
+                .and_then(|cfg| vcs::commit_message(&cfg.path, sha).ok())
+        });
+        match msg {
+            Some(body) => parse_commit_provenance(&body),
+            None => CommitProvenance::unknown(),
+        }
+    }
+
     fn finish_verified(
         &self,
         job: &Job,
@@ -1503,6 +1668,8 @@ impl Engine {
             .registry
             .repo(&r.repo)
             .is_ok_and(|repo| repo.requires_sealed_artifacts(r.scope));
+        let (diff_id, _) = self.resolve_diff_context(&r.repo, &r.sha);
+        let provenance = self.read_commit_provenance(&r.repo, &r.sha);
         self.mutate(|ledger| {
             let record = &mut ledger.jobs[(job.job_id - 1) as usize];
             if record.state == State::Superseded {
@@ -1537,6 +1704,16 @@ impl Engine {
                     "missing verified verdict"
                 );
             }
+            let now_ms = crate::config::now_ms();
+            let verdict_blob_sha256 = report.as_ref().and_then(|g| g.blob_sha256().ok());
+            let plane1_stage_summary_json = report
+                .as_ref()
+                .and_then(|g| g.plane1_stage_summary_json(now_ms).ok())
+                .unwrap_or_else(|| "{}".to_owned());
+            let work_units_json = report
+                .as_ref()
+                .and_then(|g| g.work_units_json().ok())
+                .unwrap_or_else(|| "[]".to_owned());
             let proof = Receipt::issue(
                 &self.key,
                 &job.identity,
@@ -1570,10 +1747,9 @@ impl Engine {
                 Verdict::Passed => "passed",
                 Verdict::Failed => "failed",
             };
-            let now_ms = crate::config::now_ms();
             if let Ok(seq) = self.store.index_receipt(&crate::store::ReceiptIndexInput {
                 receipt_sha256,
-                diff_id: None,
+                diff_id: Some(diff_id.clone()),
                 repo: r.repo.clone(),
                 git_sha: r.sha.clone(),
                 tree_sha: r.tree.clone(),
@@ -1585,14 +1761,14 @@ impl Engine {
                 verdict: verdict_str.to_owned(),
                 runner_binary_sha256: self.binary.clone(),
                 verification_policy_sha256: r.policy_sha256.clone(),
-                author_provenance_json: None,
-                integrator_provenance_json: None,
-                provenance_status: Some("verified".to_owned()),
+                author_provenance_json: provenance.author_provenance_json.clone(),
+                integrator_provenance_json: provenance.integrator_provenance_json.clone(),
+                provenance_status: Some(provenance.provenance_status.clone()),
                 issued_ms: now_ms,
                 verified_ms: Some(now_ms),
-                verdict_blob_sha256: None,
-                plane1_stage_summary_json: "{}".to_owned(),
-                work_units_json: "[]".to_owned(),
+                verdict_blob_sha256,
+                plane1_stage_summary_json,
+                work_units_json,
             }) {
                 self.events.publish(seq);
             }
@@ -1949,12 +2125,26 @@ impl Engine {
         });
         let ended_ms = crate::config::now_ms();
         let wall_ms = started.elapsed().as_millis() as u64;
+        let (diff_id, wave_id) =
+            self.resolve_diff_context(&job.identity.revision.repo, &job.identity.revision.sha);
+        let (cpu_user_ms, peak_rss_bytes, cache_hits) = report
+            .as_ref()
+            .map(verdict::Envelope::resource_totals)
+            .unwrap_or((None, None, None));
+        let work_units_json = report
+            .as_ref()
+            .and_then(|g| g.work_units_json().ok())
+            .unwrap_or_else(|| "[]".to_owned());
+        let replay_token = report
+            .as_ref()
+            .and_then(|g| g.replay_token().map(str::to_owned))
+            .unwrap_or_else(|| job.identity.revision.sha.clone());
         let _ = self.store.insert_stage_span(&crate::store::StageSpanInput {
             span_id: format!("job-{}-verify", job.job_id),
             job_id: Some(job.job_id),
             repo: job.identity.revision.repo.clone(),
-            diff_id: None,
-            wave_id: None,
+            diff_id: Some(diff_id),
+            wave_id,
             release_id: None,
             plane: crate::store::MACHINE_PLANE1.to_owned(),
             stage: crate::store::Plane1State::Verifying.as_str().to_owned(),
@@ -1962,14 +2152,14 @@ impl Engine {
             started_ms,
             ended_ms: Some(ended_ms),
             wall_ms,
-            cpu_user_ms: None,
+            cpu_user_ms,
             cpu_sys_ms: None,
-            peak_rss_bytes: None,
+            peak_rss_bytes,
             io_bytes: None,
-            cache_hits: None,
+            cache_hits,
             cache_misses: None,
-            work_units_json: "[]".to_owned(),
-            replay_token: Some(job.identity.revision.sha.clone()),
+            work_units_json,
+            replay_token: Some(replay_token),
         });
         runner::cleanup(&self.data, job.job_id)?;
         let finished = self.finish_verified(job, result, report);

@@ -2297,6 +2297,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn find_submission_for_sha(
+        &self,
+        repo: &str,
+        git_sha: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT submission_id, wave_id
+               FROM submissions
+              WHERE repo = ?1
+                AND (terminal_sha = ?2 OR head_sha = ?2)
+              ORDER BY CASE WHEN terminal_sha = ?2 THEN 0 ELSE 1 END,
+                       updated_ms DESC,
+                       submission_id DESC
+              LIMIT 1",
+            params![repo, git_sha],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn insert_stage_span(&self, span: &StageSpanInput) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

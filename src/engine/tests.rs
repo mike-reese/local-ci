@@ -4497,4 +4497,248 @@ fn ipc_streaming_subscribe_wait_and_adr07_zero_amplification_soak() -> Result<()
     f.engine.events.close();
     Ok(())
 }
+
+#[test]
+fn parse_commit_provenance_handles_trailers_and_unknown() {
+    let with_trailers = "\
+feat(ci): wire real provenance
+
+Detailed body explaining why.
+
+Author-Agent: antigravity
+Author-Model: gemini-4-neon-high
+Integrator-Agent: local-ci
+Integrator-Model: none
+Task: init_f1f2a916f5
+Project: local-ci
+";
+    let parsed = parse_commit_provenance(with_trailers);
+    assert_eq!(parsed.provenance_status, "trailer");
+    let author: Value =
+        serde_json::from_str(parsed.author_provenance_json.as_deref().unwrap()).unwrap();
+    assert_eq!(author["agent"], "antigravity");
+    assert_eq!(author["model"], "gemini-4-neon-high");
+    assert_eq!(author["task"], "init_f1f2a916f5");
+    assert_eq!(author["project"], "local-ci");
+    let integrator: Value =
+        serde_json::from_str(parsed.integrator_provenance_json.as_deref().unwrap()).unwrap();
+    assert_eq!(integrator["agent"], "local-ci");
+    assert_eq!(integrator["model"], "none");
+
+    let lifeos_trailers = "\
+fix(blood): check harness aliases
+
+Harness: codex
+Model: gpt-5
+Session: codex:worker-1
+Task: task_42
+";
+    let parsed_lifeos = parse_commit_provenance(lifeos_trailers);
+    assert_eq!(parsed_lifeos.provenance_status, "trailer");
+    let author_lifeos: Value =
+        serde_json::from_str(parsed_lifeos.author_provenance_json.as_deref().unwrap()).unwrap();
+    assert_eq!(author_lifeos["agent"], "codex");
+    assert_eq!(author_lifeos["harness"], "codex");
+    assert_eq!(author_lifeos["model"], "gpt-5");
+    assert_eq!(author_lifeos["session"], "codex:worker-1");
+    assert_eq!(author_lifeos["task"], "task_42");
+    assert!(parsed_lifeos.integrator_provenance_json.is_none());
+
+    let no_trailers = "fix(ci): plain human commit without trailers\n";
+    let parsed_none = parse_commit_provenance(no_trailers);
+    assert_eq!(parsed_none.provenance_status, "unknown");
+    assert!(parsed_none.author_provenance_json.is_none());
+    assert!(parsed_none.integrator_provenance_json.is_none());
+
+    let subject_with_colon = "Author-Agent: not-a-trailer-because-single-line";
+    let parsed_subject = parse_commit_provenance(subject_with_colon);
+    assert_eq!(parsed_subject.provenance_status, "unknown");
+    assert!(parsed_subject.author_provenance_json.is_none());
+
+    let non_provenance_trailer = "chore: bump\n\nSigned-off-by: Mike <mike@example.com>\n";
+    let parsed_signed = parse_commit_provenance(non_provenance_trailer);
+    assert_eq!(parsed_signed.provenance_status, "unknown");
+    assert!(parsed_signed.author_provenance_json.is_none());
+}
+
+#[test]
+fn run_job_persists_diff_id_provenance_and_verdict_summary_in_sqlite() -> Result<()> {
+    let f = Fixture::new("example")?;
+
+    // Commit 1: includes full author + integrator Git trailers, no conveyor submission -> fallback diff_id `sha:<sha>`.
+    fs::write(f.source.join("provenance.txt"), "v1\n")?;
+    vcs::git(&f.source, &["add", "provenance.txt"])?;
+    vcs::git(
+        &f.source,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "feat(ci): trailed commit",
+            "-m",
+            "Author-Agent: antigravity\nAuthor-Model: gemini-4-neon-high\nIntegrator-Agent: local-ci\nIntegrator-Model: none\nTask: init_f1f2a916f5\nProject: local-ci",
+        ],
+    )?;
+    let sha1 = vcs::rev(&f.source, "HEAD")?;
+
+    let (engine, job1) = gate_fixture(&f, "passed", 0)?;
+    let dir1 = f.data.join("jobs").join(job1.job_id.to_string());
+    engine.run_job(&job1, |_| run_gate(&dir1))?;
+
+    struct SpanRow {
+        diff_id: Option<String>,
+        cpu_user_ms: Option<i64>,
+        peak_rss_bytes: Option<i64>,
+        cache_hits: Option<i64>,
+        work_units_json: String,
+        replay_token: Option<String>,
+    }
+    struct ReceiptRow {
+        diff_id: Option<String>,
+        author_provenance_json: Option<String>,
+        integrator_provenance_json: Option<String>,
+        provenance_status: Option<String>,
+        verdict_blob_sha256: Option<String>,
+        plane1_stage_summary_json: String,
+        work_units_json: String,
+    }
+
+    let conn = rusqlite::Connection::open(crate::store::db_path(&f.data))?;
+    let expected_fallback_diff_id = format!("sha:{sha1}");
+    let span = conn.query_row(
+        "SELECT diff_id, cpu_user_ms, peak_rss_bytes, cache_hits, work_units_json, replay_token
+           FROM v1_delivery_stage_span
+          WHERE span_id = ?1",
+        rusqlite::params![format!("job-{}-verify", job1.job_id)],
+        |r| {
+            Ok(SpanRow {
+                diff_id: r.get(0)?,
+                cpu_user_ms: r.get(1)?,
+                peak_rss_bytes: r.get(2)?,
+                cache_hits: r.get(3)?,
+                work_units_json: r.get(4)?,
+                replay_token: r.get(5)?,
+            })
+        },
+    )?;
+    assert_eq!(
+        span.diff_id.as_deref(),
+        Some(expected_fallback_diff_id.as_str())
+    );
+    assert_eq!(span.cpu_user_ms, Some(6));
+    assert_eq!(span.peak_rss_bytes, Some(8192));
+    assert_eq!(span.cache_hits, Some(1));
+    assert_eq!(span.replay_token.as_deref(), Some("bt1_example"));
+    let span_wu: Value = serde_json::from_str(&span.work_units_json)?;
+    assert_eq!(span_wu["sql_queries"], 1_000_000_000);
+    assert_eq!(span_wu["max_reachable_tests"], 25);
+
+    let rec = conn.query_row(
+        "SELECT diff_id, author_provenance_json, integrator_provenance_json, provenance_status,
+                verdict_blob_sha256, plane1_stage_summary_json, work_units_json
+           FROM v1_ci_receipt
+          WHERE job_id = ?1",
+        rusqlite::params![job1.job_id as i64],
+        |r| {
+            Ok(ReceiptRow {
+                diff_id: r.get(0)?,
+                author_provenance_json: r.get(1)?,
+                integrator_provenance_json: r.get(2)?,
+                provenance_status: r.get(3)?,
+                verdict_blob_sha256: r.get(4)?,
+                plane1_stage_summary_json: r.get(5)?,
+                work_units_json: r.get(6)?,
+            })
+        },
+    )?;
+    assert_eq!(
+        rec.diff_id.as_deref(),
+        Some(expected_fallback_diff_id.as_str())
+    );
+    assert_eq!(rec.provenance_status.as_deref(), Some("trailer"));
+    assert!(rec
+        .verdict_blob_sha256
+        .as_deref()
+        .is_some_and(|h| lower_hex(h, 64)));
+    let author_val: Value = serde_json::from_str(rec.author_provenance_json.as_deref().unwrap())?;
+    assert_eq!(author_val["agent"], "antigravity");
+    assert_eq!(author_val["model"], "gemini-4-neon-high");
+    assert_eq!(author_val["task"], "init_f1f2a916f5");
+    assert_eq!(author_val["project"], "local-ci");
+    let integrator_val: Value =
+        serde_json::from_str(rec.integrator_provenance_json.as_deref().unwrap())?;
+    assert_eq!(integrator_val["agent"], "local-ci");
+    assert_eq!(integrator_val["model"], "none");
+    let stage_summary: Value = serde_json::from_str(&rec.plane1_stage_summary_json)?;
+    let stages = stage_summary.as_array().context("expected stage array")?;
+    assert_eq!(stages.len(), 2);
+    assert_eq!(stages[0]["stage_id"], "check");
+    assert_eq!(stages[0]["wall_ms"], 5);
+    assert_eq!(stages[0]["cpu_user_ms"], 6);
+    assert_eq!(stages[0]["peak_rss_bytes"], 8192);
+    assert_eq!(stages[0]["cache_hits"], 1);
+    assert_eq!(stages[1]["stage_id"], "test");
+    assert_eq!(stages[1]["wall_ms"], 5);
+    let rec_wu: Value = serde_json::from_str(&rec.work_units_json)?;
+    assert_eq!(rec_wu["sql_queries"], 1_000_000_000);
+
+    // Commit 2: no trailers + registered conveyor submission -> submission_id used as diff_id, status == "unknown".
+    fs::write(f.source.join("provenance.txt"), "v2\n")?;
+    vcs::git(&f.source, &["add", "provenance.txt"])?;
+    vcs::git(
+        &f.source,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "chore: commit without trailers",
+        ],
+    )?;
+    let sub = engine.land_submit(&crate::land::LandSubmitArgs {
+        repo: f.source.to_string_lossy().into_owned(),
+        task: None,
+        fixes_breaker: None,
+        repair_of: None,
+        intent_json: "{}".into(),
+    })?;
+    let submission_id = sub["submission"]["submission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    f.publish(&engine, &f.query("main")?, false)?;
+    let job2 = engine.claim(&f.name)?.context("missing second gate job")?;
+    let dir2 = f.data.join("jobs").join(job2.job_id.to_string());
+    engine.run_job(&job2, |_| run_gate(&dir2))?;
+
+    let span2_diff_id: Option<String> = conn.query_row(
+        "SELECT diff_id FROM v1_delivery_stage_span WHERE span_id = ?1",
+        rusqlite::params![format!("job-{}-verify", job2.job_id)],
+        |r| r.get(0),
+    )?;
+    assert_eq!(span2_diff_id.as_deref(), Some(submission_id.as_str()));
+
+    let (rec2_diff_id, rec2_author, rec2_status): (Option<String>, Option<String>, Option<String>) =
+        conn.query_row(
+            "SELECT diff_id, author_provenance_json, provenance_status
+               FROM v1_ci_receipt
+              WHERE job_id = ?1",
+            rusqlite::params![job2.job_id as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    assert_eq!(rec2_diff_id.as_deref(), Some(submission_id.as_str()));
+    assert!(rec2_author.is_none());
+    assert_eq!(rec2_status.as_deref(), Some("unknown"));
+    Ok(())
+}
 mod preparation;

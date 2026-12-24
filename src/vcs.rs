@@ -78,6 +78,10 @@ pub fn rev(path: &Path, reference: &str) -> Result<String> {
     Ok(sha)
 }
 
+pub fn commit_message(path: &Path, sha: &str) -> Result<String> {
+    git(path, &["log", "-1", "--format=%B", "--end-of-options", sha])
+}
+
 /// Resolve the Git common directory for a checkout or worktree by inspecting `.git` directly.
 fn resolve_git_common_dir(repo_path: &Path) -> Result<PathBuf> {
     let dot_git = repo_path.join(".git");

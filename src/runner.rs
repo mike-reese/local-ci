@@ -525,12 +525,13 @@ pub(crate) fn step_env(
     put("SCCACHE_DIRECT", "false".into());
     put("npm_config_cache", paths.npm_cache.as_os_str().to_owned());
     for key in [
+        "LOCAL_CI_USER_MODE",
         "RUSTUP_HOME",
         "SCCACHE_DIR",
         "SCCACHE_LOCAL_RW_MODE",
         "SCCACHE_MAX_FRAME_LENGTH",
     ] {
-        if let Some(val) = inherited.get(key) {
+        if let Some(val) = inherited.get(key).filter(|v| !v.is_empty()) {
             put(key, val.clone());
         }
     }
@@ -1117,5 +1118,45 @@ mod tests {
         );
         assert!(vcs::git(&src3, &["status", "--porcelain", "--ignored"])?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn step_env_forwards_local_ci_user_mode_only_when_present() {
+        let paths = SandboxPaths::canonical();
+        let rev = Revision {
+            repo: "demo".into(),
+            scope: Scope::Landed,
+            git_ref: crate::config::MAIN.into(),
+            sha: "a".repeat(40),
+            tree: "b".repeat(40),
+            prior_sha: "c".repeat(40),
+            policy_sha256: "d".repeat(64),
+        };
+        let extra = BTreeMap::new();
+
+        let empty_inherited = BTreeMap::new();
+        let env_absent = step_env(&paths, &rev, 4, &empty_inherited, true, false, &extra);
+        assert!(
+            !env_absent.contains_key("LOCAL_CI_USER_MODE"),
+            "LOCAL_CI_USER_MODE must be omitted when not inherited"
+        );
+
+        let mut empty_val = BTreeMap::new();
+        empty_val.insert("LOCAL_CI_USER_MODE".into(), OsString::new());
+        let env_empty = step_env(&paths, &rev, 4, &empty_val, true, false, &extra);
+        assert!(
+            !env_empty.contains_key("LOCAL_CI_USER_MODE"),
+            "empty LOCAL_CI_USER_MODE must not be forwarded"
+        );
+
+        let mut user_inherited = BTreeMap::new();
+        user_inherited.insert("LOCAL_CI_USER_MODE".into(), OsString::from("1"));
+        let env_present = step_env(&paths, &rev, 4, &user_inherited, true, false, &extra);
+        assert_eq!(
+            env_present
+                .get("LOCAL_CI_USER_MODE")
+                .map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new("1"))
+        );
     }
 }

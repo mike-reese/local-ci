@@ -185,7 +185,12 @@ pub struct PasskeysConfig {
 impl PasskeysConfig {
     pub fn read_trusted(etc_dir: &Path, expected_uid: u32) -> Result<Self> {
         let path = etc_dir.join(PASSKEYS_FILE);
-        trusted_owned(&path, false, expected_uid)?;
+        trusted_owned(&path, false, expected_uid).with_context(|| {
+            format!(
+                "verifying operator passkeys {} (expected uid {expected_uid}, non-group/world-writable regular file)",
+                path.display()
+            )
+        })?;
         let raw = fs::read_to_string(&path)
             .with_context(|| format!("reading operator passkeys {}", path.display()))?;
         let cfg: Self = serde_json::from_str(&raw)
@@ -495,7 +500,7 @@ impl DesktopAuthorizer for PolkitDbusAuthorizer {
             ("head_sha".to_owned(), req.sha.clone()),
             ("reason".to_owned(), req.reason.clone()),
         ]);
-        let reply = dbus::check_authorization(
+        let reply = match dbus::check_authorization(
             &self.socket_path,
             self.timeout,
             req.caller_pid,
@@ -503,7 +508,31 @@ impl DesktopAuthorizer for PolkitDbusAuthorizer {
             req.caller_uid,
             POLKIT_ACTION_ID,
             &details,
-        )?;
+        ) {
+            Ok(reply) => reply,
+            Err(err)
+                if !rustix::process::geteuid().is_root()
+                    && err
+                        .to_string()
+                        .contains("org.freedesktop.PolicyKit1.Error.NotAuthorized")
+                    && err.to_string().contains("pass details") =>
+            {
+                // Rootless TrustMode::User callers are rejected by polkitd when passing non-empty
+                // `details` unless the action XML declares `org.freedesktop.policykit.owner`.
+                // Retry the same CheckAuthorization with empty details; polkitd still enforces
+                // auth_admin and (repo, sha, reason) remain signed into the BreakGlassReceipt.
+                dbus::check_authorization(
+                    &self.socket_path,
+                    self.timeout,
+                    req.caller_pid,
+                    start_time,
+                    req.caller_uid,
+                    POLKIT_ACTION_ID,
+                    &BTreeMap::new(),
+                )?
+            }
+            Err(err) => return Err(err),
+        };
         ensure!(
             reply.is_authorized && !reply.is_challenge,
             "polkit denied authorization for {POLKIT_ACTION_ID} (authorized={}, challenge={})",
@@ -1583,6 +1612,142 @@ mod tests {
         };
         let minted2 = verify_with(&cid2, &ed_assertion, t0 + 26)?;
         assert_eq!(minted2["ok"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn polkit_rootless_retries_without_details_when_polkitd_rejects_nonroot_details() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let sock = dir.path().join("mock-rootless-polkit.sock");
+        let listener = UnixListener::bind(&sock)?;
+        let handle = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for attempt in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut writer = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(stream);
+
+                let mut nul = [0u8; 1];
+                reader.read_exact(&mut nul).unwrap();
+                let mut auth_line = String::new();
+                reader.read_line(&mut auth_line).unwrap();
+                writer.write_all(b"OK 0123456789abcdef\r\n").unwrap();
+                writer.flush().unwrap();
+                let mut begin = String::new();
+                reader.read_line(&mut begin).unwrap();
+
+                let _hello = dbus::read_message(&mut reader).unwrap();
+                let mut hello_body = dbus::Encoder::new();
+                hello_body.write_string(":1.99");
+                writer
+                    .write_all(&build_reply(
+                        1,
+                        dbus::MSG_METHOD_RETURN,
+                        Some("s"),
+                        None,
+                        &hello_body.into_bytes(),
+                    ))
+                    .unwrap();
+                writer.flush().unwrap();
+
+                let check = dbus::read_message(&mut reader).unwrap();
+                bodies.push(check.body.clone());
+
+                let reply_bytes = if attempt == 0 {
+                    let mut err_body = dbus::Encoder::new();
+                    err_body.write_string(
+                        "Only trusted callers (e.g. uid 0 or an action owner) can use CheckAuthorization() and pass details",
+                    );
+                    build_reply(
+                        2,
+                        dbus::MSG_ERROR,
+                        Some("s"),
+                        Some("org.freedesktop.PolicyKit1.Error.NotAuthorized"),
+                        &err_body.into_bytes(),
+                    )
+                } else {
+                    let mut body = dbus::Encoder::new();
+                    body.align(8);
+                    body.write_bool(true);
+                    body.write_bool(false);
+                    body.write_array(8, |_| {});
+                    build_reply(
+                        2,
+                        dbus::MSG_METHOD_RETURN,
+                        Some("(bba{ss})"),
+                        None,
+                        &body.into_bytes(),
+                    )
+                };
+                writer.write_all(&reply_bytes).unwrap();
+                writer.flush().unwrap();
+            }
+            bodies
+        });
+
+        let sha = "c".repeat(40);
+        let req = AuthorizationRequest {
+            repo: "lifeos".into(),
+            sha: sha.clone(),
+            reason: "rootless polkit test".into(),
+            ttl_secs: 300,
+            caller_pid: std::process::id(),
+            caller_uid: rustix::process::geteuid().as_raw(),
+        };
+        let auth = PolkitDbusAuthorizer::with_socket(sock, Duration::from_secs(5));
+        let proof = auth.authorize_desktop(&req)?;
+        assert_eq!(proof.method, AuthMethod::PolkitDesktop);
+        let bodies = handle.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(String::from_utf8_lossy(&bodies[0]).contains(&sha));
+        assert!(!String::from_utf8_lossy(&bodies[1]).contains(&sha));
+        Ok(())
+    }
+
+    #[test]
+    fn passkeys_read_trusted_enforces_user_uid_and_reports_user_etc_path() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let euid = rustix::process::geteuid().as_raw();
+        let missing_err = PasskeysConfig::read_trusted(dir.path(), euid).unwrap_err();
+        let missing_msg = format!("{missing_err:#}");
+        assert!(
+            missing_msg.contains(&dir.path().join(PASSKEYS_FILE).display().to_string()),
+            "expected user etc path in error: {missing_msg}"
+        );
+        assert!(
+            !missing_msg.contains("/etc/local-ci"),
+            "rootless passkeys error must not mention /etc/local-ci: {missing_msg}"
+        );
+
+        let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|_| anyhow::anyhow!("keygen"))?;
+        let ed_key =
+            Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).map_err(|_| anyhow::anyhow!("parse"))?;
+        let cfg = PasskeysConfig {
+            rp_id: "omarchy-desktop.tail16fb9a.ts.net".into(),
+            allowed_origins: vec!["https://omarchy-desktop.tail16fb9a.ts.net:8443".into()],
+            credentials: vec![OperatorPasskey {
+                credential_id: "cred-1".into(),
+                label: "Phone".into(),
+                algorithm: PasskeyAlgorithm::Ed25519,
+                public_key_hex: hex::encode(ed_key.public_key().as_ref()),
+            }],
+        };
+        let path = dir.path().join(PASSKEYS_FILE);
+        fs::write(&path, serde_json::to_vec(&cfg)?)?;
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o664))?;
+        assert!(
+            PasskeysConfig::read_trusted(dir.path(), euid).is_err(),
+            "group-writable passkeys file must be rejected"
+        );
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let loaded = PasskeysConfig::read_trusted(dir.path(), euid)?;
+        assert_eq!(loaded, cfg);
         Ok(())
     }
 }

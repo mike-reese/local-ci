@@ -272,6 +272,63 @@ impl Envelope {
         );
         Ok(())
     }
+
+    pub fn plane1_stage_summary_json(&self, finished_ms: u64) -> Result<String> {
+        let mut cursor = finished_ms.saturating_sub(self.duration_ms);
+        let stages: Vec<serde_json::Value> = self
+            .stages
+            .iter()
+            .map(|stage| {
+                let started_ms = cursor;
+                let ended_ms = started_ms.saturating_add(stage.duration_ms);
+                cursor = ended_ms;
+                serde_json::json!({
+                    "stage_id": stage.name,
+                    "verdict": stage.verdict,
+                    "started_ms": started_ms,
+                    "ended_ms": ended_ms,
+                    "wall_ms": stage.duration_ms,
+                    "duration_ms": stage.duration_ms,
+                    "cpu_user_ms": stage.cpu_ms,
+                    "peak_rss_bytes": stage.peak_rss_bytes,
+                    "cache_hits": stage.cache_hits,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_string(&stages)?)
+    }
+
+    pub fn work_units_json(&self) -> Result<String> {
+        Ok(serde_json::to_string(&self.work_units)?)
+    }
+
+    pub fn blob_sha256(&self) -> Result<String> {
+        Ok(digest(&serde_json::to_vec(self)?))
+    }
+
+    pub fn resource_totals(&self) -> (Option<u64>, Option<u64>, Option<u64>) {
+        let mut cpu_sum: Option<u64> = None;
+        let mut max_rss: Option<u64> = None;
+        let mut cache_hits_sum: Option<u64> = None;
+        for stage in &self.stages {
+            if let Some(cpu) = stage.cpu_ms {
+                cpu_sum = Some(cpu_sum.unwrap_or(0).saturating_add(cpu));
+            }
+            if let Some(rss) = stage.peak_rss_bytes {
+                max_rss = Some(max_rss.map_or(rss, |cur| cur.max(rss)));
+            }
+            if let Some(hits) = stage.cache_hits {
+                cache_hits_sum = Some(cache_hits_sum.unwrap_or(0).saturating_add(hits));
+            }
+        }
+        (cpu_sum, max_rss, cache_hits_sum)
+    }
+
+    pub fn replay_token(&self) -> Option<&str> {
+        self.verify_replay_token
+            .as_deref()
+            .or(self.cli_replay_token.as_deref())
+    }
 }
 
 fn checked_file(dir: &Path, relative: &Path, owner: u32) -> Result<File> {

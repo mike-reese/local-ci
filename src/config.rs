@@ -16,6 +16,90 @@ pub const BIN: &str = "/usr/local/lib/local-ci/local-ci";
 pub const MAIN: &str = "refs/heads/main";
 pub const DEFAULT_BUILDER_USER: &str = "local-ci";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustMode {
+    Root,
+    User,
+}
+
+impl TrustMode {
+    pub fn current() -> Self {
+        if rustix::process::geteuid().is_root() {
+            Self::Root
+        } else {
+            Self::User
+        }
+    }
+
+    pub fn expected_uid(self) -> u32 {
+        match self {
+            Self::Root => 0,
+            Self::User => rustix::process::geteuid().as_raw(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeLayout {
+    pub mode: TrustMode,
+    pub data: PathBuf,
+    pub etc: PathBuf,
+    pub socket: PathBuf,
+    pub bin: PathBuf,
+}
+
+fn env_abs_path(key: &str) -> Result<Option<PathBuf>> {
+    let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(val);
+    ensure!(path.is_absolute(), "{key} must be an absolute path");
+    Ok(Some(path))
+}
+
+impl RuntimeLayout {
+    pub fn resolve() -> Result<Self> {
+        let mode = TrustMode::current();
+        let euid = rustix::process::geteuid().as_raw();
+        let data = env_abs_path("LOCAL_CI_DATA_DIR")?.unwrap_or_else(|| PathBuf::from(DATA));
+        let etc = match env_abs_path("LOCAL_CI_ETC_DIR")? {
+            Some(path) => path,
+            None if mode == TrustMode::Root => PathBuf::from(ETC),
+            None => match env_abs_path("XDG_CONFIG_HOME")? {
+                Some(xdg) => xdg.join("local-ci"),
+                None => home()?.join(".config/local-ci"),
+            },
+        };
+        let socket = match env_abs_path("LOCAL_CI_SOCKET")? {
+            Some(path) => path,
+            None if mode == TrustMode::Root => PathBuf::from(SOCKET),
+            None => match env_abs_path("XDG_RUNTIME_DIR")? {
+                Some(xdg) => xdg.join("local-ci.sock"),
+                None => PathBuf::from(format!("/run/user/{euid}/local-ci.sock")),
+            },
+        };
+        let bin = match env_abs_path("LOCAL_CI_BIN")? {
+            Some(path) => path,
+            None if mode == TrustMode::Root => PathBuf::from(BIN),
+            None => match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(_) => home()?.join(".local/bin/local-ci"),
+            },
+        };
+        Ok(Self {
+            mode,
+            data,
+            etc,
+            socket,
+            bin,
+        })
+    }
+
+    pub fn expected_uid(&self) -> u32 {
+        self.mode.expected_uid()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Registry {
@@ -259,6 +343,49 @@ impl Registry {
             .unwrap_or_else(builder_user_name)
     }
 
+    pub fn resolve_accounts(&self, mode: TrustMode) -> Result<(u32, u32)> {
+        match mode {
+            TrustMode::Root => {
+                let owner = uid(&self.resolved_owner_user()?)?;
+                let builder = uid(&self.resolved_builder_user())?;
+                ensure!(owner != builder, "builder must not be owner");
+                Ok((owner, builder))
+            }
+            TrustMode::User => {
+                let euid = rustix::process::geteuid().as_raw();
+                let owner = match self.owner_user.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(user) => uid(user)?,
+                    None => match std::env::var("LOCAL_CI_OWNER_USER")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                    {
+                        Some(user) => uid(&user)?,
+                        None => euid,
+                    },
+                };
+                let builder = match self
+                    .builder_user
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(user) => uid(user)?,
+                    None => match std::env::var("LOCAL_CI_BUILDER_USER")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                    {
+                        Some(user) => uid(&user)?,
+                        None => euid,
+                    },
+                };
+                ensure!(
+                    owner == euid && builder == euid,
+                    "user-mode owner and builder must match current uid ({euid})"
+                );
+                Ok((owner, builder))
+            }
+        }
+    }
+
     pub fn check_sources(&self, root: &Path) -> Result<()> {
         for repo in self.repos.values() {
             ensure!(
@@ -402,12 +529,12 @@ pub fn home() -> Result<PathBuf> {
     Ok(std::env::var_os("HOME").context("HOME unset")?.into())
 }
 
-pub fn root_owned(path: &Path, directory: bool) -> Result<()> {
+pub fn trusted_owned(path: &Path, directory: bool, expected_uid: u32) -> Result<()> {
     let meta = path
         .symlink_metadata()
         .with_context(|| path.display().to_string())?;
     ensure!(
-        meta.uid() == 0
+        meta.uid() == expected_uid
             && meta.mode() & 0o022 == 0
             && if directory {
                 meta.is_dir()
@@ -417,6 +544,38 @@ pub fn root_owned(path: &Path, directory: bool) -> Result<()> {
         "untrusted owner, type or permissions on {}",
         path.display()
     );
+    Ok(())
+}
+
+pub fn trusted_ancestor(path: &Path, expected_uid: u32) -> Result<()> {
+    let meta = path
+        .symlink_metadata()
+        .with_context(|| path.display().to_string())?;
+    ensure!(
+        (meta.uid() == expected_uid || meta.uid() == 0)
+            && meta.mode() & 0o022 == 0
+            && meta.is_dir(),
+        "untrusted ancestor directory {}",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn root_owned(path: &Path, directory: bool) -> Result<()> {
+    trusted_owned(path, directory, 0)
+}
+
+pub fn chown_if_needed(path: &Path, target_uid: u32) -> Result<()> {
+    if target_uid != rustix::process::geteuid().as_raw() {
+        std::os::unix::fs::chown(path, Some(target_uid), None)?;
+    }
+    Ok(())
+}
+
+pub fn lchown_if_needed(path: &Path, target_uid: u32) -> Result<()> {
+    if target_uid != rustix::process::geteuid().as_raw() {
+        std::os::unix::fs::lchown(path, Some(target_uid), None)?;
+    }
     Ok(())
 }
 

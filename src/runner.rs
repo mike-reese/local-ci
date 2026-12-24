@@ -1,8 +1,8 @@
 mod isolation;
 
 use crate::config::{
-    atomic, builder_user_name, digest, hash_file, root_owned, uid, ArtifactSpec, DeployRules,
-    NetworkFetch, Repo, BIN, DATA, ETC,
+    atomic, builder_user_name, chown_if_needed, digest, hash_file, lchown_if_needed, trusted_owned,
+    uid, ArtifactSpec, DeployRules, NetworkFetch, Repo, RuntimeLayout, TrustMode, BIN, ETC,
 };
 use crate::receipt::{Identity, Revision, Scope};
 use crate::{gc, vcs, verdict};
@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{chown, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -124,28 +124,63 @@ pub(crate) fn affinity_jobs() -> Result<u64> {
 }
 
 pub fn worker(job_id: u64) -> Result<()> {
-    let builder_user = builder_user_name();
-    ensure!(
-        job_id > 0 && rustix::process::geteuid().as_raw() == uid(&builder_user)?,
-        "worker requires the {builder_user} account"
-    );
-    ensure!(
-        File::open(Path::new(ETC).join("ci-signer.key")).is_err(),
-        "builder can read signer key"
-    );
-    let dir = Path::new(DATA).join("jobs").join(job_id.to_string());
+    let euid = rustix::process::geteuid().as_raw();
+    ensure!(job_id > 0 && euid != 0, "invalid worker invocation");
+    let layout = RuntimeLayout::resolve()?;
+    let dir = layout.data.join("jobs").join(job_id.to_string());
     let path = dir.join("request.json");
-    root_owned(&path, false)?;
+    let req_uid = path
+        .symlink_metadata()
+        .with_context(|| path.display().to_string())?
+        .uid();
+    ensure!(
+        req_uid == 0 || req_uid == euid,
+        "untrusted worker request owner"
+    );
+    trusted_owned(&path, false, req_uid)?;
+    let (worker_layout, worker_bin) = if req_uid == 0 {
+        let builder_user = builder_user_name();
+        ensure!(
+            euid == uid(&builder_user)?,
+            "worker requires the {builder_user} account"
+        );
+        ensure!(
+            File::open(Path::new(ETC).join("ci-signer.key")).is_err(),
+            "builder can read signer key"
+        );
+        let bin = std::env::var_os("LOCAL_CI_BIN")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(BIN));
+        let root_layout = RuntimeLayout {
+            mode: TrustMode::Root,
+            etc: PathBuf::from(ETC),
+            ..layout
+        };
+        (root_layout, bin)
+    } else {
+        if let Ok(builder_user) = std::env::var("LOCAL_CI_BUILDER_USER") {
+            if !builder_user.trim().is_empty() {
+                ensure!(
+                    euid == uid(&builder_user)?,
+                    "worker requires the {builder_user} account"
+                );
+            }
+        }
+        let bin = layout.bin.clone();
+        (layout, bin)
+    };
     let bytes = fs::read(&path)?;
     let req: Request = serde_json::from_slice(&bytes)?;
     ensure!(req.job_id == job_id, "wrong worker request");
     if let Some(fetch) = &req.network_fetch {
         fetch.check_helper()?;
     }
-    let mut command = isolation::prepare(Path::new(DATA), &dir, &req)?;
+    let (mut command, sandbox_bin) =
+        isolation::prepare_for_worker(&worker_layout, &dir, &req, &worker_bin)?;
     let jobs = affinity_jobs()?;
     let status = command
-        .arg(BIN)
+        .arg(sandbox_bin)
         .arg("worker-steps")
         .arg(job_id.to_string())
         .arg(jobs.to_string())
@@ -363,16 +398,28 @@ fn prepare_mountpoints(
 }
 
 #[cfg(test)]
-pub(crate) use isolation::{create_scratch, prepare, sandbox};
+pub(crate) use isolation::{create_scratch, prepare, prepare_for_worker, sandbox};
 
 pub fn worker_steps(job_id: u64, jobs: u64, request_digest: &str) -> Result<()> {
-    let builder_user = builder_user_name();
+    let euid = rustix::process::geteuid().as_raw();
+    let user_mode = std::env::var("LOCAL_CI_USER_MODE").as_deref() == Ok("1");
     ensure!(
-        job_id > 0
-            && jobs == affinity_jobs()?
-            && rustix::process::geteuid().as_raw() == uid(&builder_user)?,
+        job_id > 0 && jobs == affinity_jobs()? && euid != 0,
         "invalid isolated worker"
     );
+    if !user_mode {
+        let builder_user = builder_user_name();
+        ensure!(euid == uid(&builder_user)?, "invalid isolated worker");
+    } else if let Ok(builder_user) = std::env::var("LOCAL_CI_BUILDER_USER") {
+        if !builder_user.trim().is_empty() {
+            ensure!(euid == uid(&builder_user)?, "invalid isolated worker");
+        }
+    }
+    ensure!(
+        File::open(Path::new(ETC).join("ci-signer.key")).is_err(),
+        "isolated worker can read signer key"
+    );
+    let layout = RuntimeLayout::resolve()?;
     let bytes = fs::read(Path::new(WORK_ROOT).join("request.json"))?;
     ensure!(digest(&bytes) == request_digest, "worker request changed");
     let req: Request = serde_json::from_slice(&bytes)?;
@@ -380,7 +427,7 @@ pub fn worker_steps(job_id: u64, jobs: u64, request_digest: &str) -> Result<()> 
         req.job_id == job_id
             && req
                 .target
-                .starts_with(gc::root(Path::new(DATA), &req.identity.revision.repo)),
+                .starts_with(gc::root(&layout.data, &req.identity.revision.repo)),
         "invalid isolated target"
     );
     execute_in(&SandboxPaths::canonical(), &req, jobs)
@@ -413,10 +460,28 @@ pub(crate) fn step_env(
     put("CI", "true".into());
     put("HOME", paths.tmp.as_os_str().to_owned());
     put("TMPDIR", paths.tmp.as_os_str().to_owned());
-    put(
-        "PATH",
-        "/usr/local/lib/local-ci/tools/bin:/usr/bin:/bin".into(),
-    );
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    let euid = rustix::process::geteuid().as_raw();
+    if let Some(tools_bin) = inherited
+        .get("LOCAL_CI_TOOLS_BIN")
+        .filter(|v| !v.is_empty())
+    {
+        let dir = PathBuf::from(tools_bin);
+        if dir.is_absolute() && trusted_owned(&dir, true, euid).is_ok() {
+            path_entries.push(dir);
+        }
+    } else if let Ok(home_dir) = crate::config::home() {
+        let local_bin = home_dir.join(".local/bin");
+        if trusted_owned(&local_bin, true, euid).is_ok() {
+            path_entries.push(local_bin);
+        }
+    }
+    path_entries.push(PathBuf::from("/usr/local/lib/local-ci/tools/bin"));
+    path_entries.push(PathBuf::from("/usr/bin"));
+    path_entries.push(PathBuf::from("/bin"));
+    let joined_path = std::env::join_paths(&path_entries)
+        .unwrap_or_else(|_| OsString::from("/usr/local/lib/local-ci/tools/bin:/usr/bin:/bin"));
+    put("PATH", joined_path);
     put("GIT_TERMINAL_PROMPT", "0".into());
     put("GIT_CONFIG_NOSYSTEM", "1".into());
     put("CARGO_HOME", paths.cargo_home.as_os_str().to_owned());
@@ -828,9 +893,9 @@ pub fn stage(
     };
     atomic(&dir.join("request.json"), &serde_json::to_vec(&req)?, 0o444)?;
     for entry in walkdir::WalkDir::new(&src).follow_links(false) {
-        std::os::unix::fs::lchown(entry?.path(), Some(builder), None)?;
+        lchown_if_needed(entry?.path(), builder)?;
     }
-    chown(&out, Some(builder), None)?;
+    chown_if_needed(&out, builder)?;
     fs::set_permissions(&target, fs::Permissions::from_mode(0o700))?;
     for path in [
         data.join("cache/targets"),
@@ -839,7 +904,7 @@ pub fn stage(
     ] {
         fs::set_permissions(path, fs::Permissions::from_mode(0o711))?;
     }
-    chown(&target, Some(builder), None)?;
+    chown_if_needed(&target, builder)?;
     Ok((dir, lease))
 }
 
@@ -874,16 +939,24 @@ pub fn cleanup(data: &Path, job: u64) -> Result<()> {
     Ok(())
 }
 
+fn systemctl_command(mode: TrustMode) -> Command {
+    let mut cmd = Command::new("/usr/bin/systemctl");
+    if mode == TrustMode::User {
+        cmd.arg("--user");
+    }
+    cmd
+}
+
 pub fn launch(job: u64) -> Result<()> {
-    success(Command::new("/usr/bin/systemctl").args(["start", "--wait", &unit(job)]))
+    success(systemctl_command(TrustMode::current()).args(["start", "--wait", &unit(job)]))
 }
 
 pub fn stop(job: u64) -> Result<()> {
-    success(Command::new("/usr/bin/systemctl").args(["stop", &unit(job)]))
+    success(systemctl_command(TrustMode::current()).args(["stop", &unit(job)]))
 }
 
 pub fn require_idle(job: u64) -> Result<()> {
-    let response = Command::new("/usr/bin/systemctl")
+    let response = systemctl_command(TrustMode::current())
         .args(["show", "--all", "--property=ActiveState,Job", &unit(job)])
         .output()?;
     let status = std::str::from_utf8(&response.stdout)?;

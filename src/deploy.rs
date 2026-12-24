@@ -1,4 +1,4 @@
-use crate::config::{PublishConfig, Repo, DATA, MAIN};
+use crate::config::{PublishConfig, Repo, RuntimeLayout, DATA, MAIN};
 use crate::engine::{Proof, Selector, State};
 use crate::ipc::Client;
 use crate::receipt::{Scope, Verdict};
@@ -197,7 +197,10 @@ pub fn run(client: &Client, repo: &Repo, query: &Selector, args: &Deploy) -> Res
     let proof = client.lookup(&current_query)?.context("missing CI proof")?;
     authorize(&proof, query, scope)?;
     let job = &proof.job;
-    let sealed = Path::new(DATA)
+    let data = RuntimeLayout::resolve()
+        .map(|l| l.data)
+        .unwrap_or_else(|_| std::path::PathBuf::from(DATA));
+    let sealed = data
         .join("jobs")
         .join(job.job_id.to_string())
         .join("sealed");

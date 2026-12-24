@@ -1,9 +1,14 @@
 mod preparation;
 use crate::config::{
-    atomic, digest, hash_file, publish_evidence, read_json, root_owned, uid, Registry, Repo, BIN,
-    DATA, ETC, MAIN,
+    atomic, digest, hash_file, publish_evidence, read_json, trusted_ancestor, trusted_owned,
+    Registry, Repo, RuntimeLayout, TrustMode, MAIN,
 };
-use crate::receipt::{load_key, lower_hex, Identity, Receipt, Revision, Scope, Verdict};
+#[cfg(test)]
+use crate::config::{BIN, ETC};
+use crate::receipt::{
+    load_key_for_uid, load_legacy_pubkeys, load_pubkey_file, lower_hex, Identity, LegacyPubkey,
+    Receipt, Revision, Scope, Verdict, VerifiedWith,
+};
 use crate::{gc, runner, vcs, verdict};
 use anyhow::{ensure, Context, Result};
 pub use preparation::{Attempt, Prepare};
@@ -41,9 +46,26 @@ pub struct Job {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preparation: Option<Preparation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepare_detail: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cancelled: Option<bool>,
 }
 
 impl Job {
+    pub(crate) fn is_legacy_prepare(&self) -> bool {
+        self.kind
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|obj| obj.contains_key("prepare"))
+    }
+
+    pub(crate) fn is_prepare_candidate(&self) -> bool {
+        self.candidate().is_some() || self.is_legacy_prepare()
+    }
+
     fn receipt_path(&self, data: &Path) -> PathBuf {
         data.join("receipts")
             .join(&self.identity.revision.repo)
@@ -58,7 +80,13 @@ impl Job {
             ))
     }
 
-    fn authenticate(&self, data: &Path, registry: &Registry, public: &[u8]) -> Result<Receipt> {
+    fn authenticate(
+        &self,
+        data: &Path,
+        registry: &Registry,
+        public: &[u8],
+        legacy_pubkeys: &[LegacyPubkey],
+    ) -> Result<Receipt> {
         let repo = registry.repo(&self.identity.revision.repo)?;
         let path = self.receipt_path(data);
         let meta = path.symlink_metadata()?;
@@ -76,15 +104,14 @@ impl Job {
             "invalid receipt shape"
         );
         let require_artifacts = repo.requires_sealed_artifacts(self.identity.revision.scope);
-        match self.binding(data, signed.payload.verdict)? {
-            Some(binding) => signed.verify_preparation(
-                public,
-                &self.identity,
-                require_artifacts,
-                Some(&binding),
-            )?,
-            None => signed.verify(public, &self.identity, require_artifacts)?,
-        }
+        let binding = self.binding(data, signed.payload.verdict)?;
+        signed.verify_with_keys(
+            Some(public),
+            legacy_pubkeys,
+            &self.identity,
+            require_artifacts,
+            binding.as_deref(),
+        )?;
         ensure!(
             signed.payload.job_id.is_none_or(|id| id == self.job_id),
             "receipt job mismatch"
@@ -169,6 +196,9 @@ impl Ledger {
                     continue;
                 }
             }
+            if job.is_legacy_prepare() {
+                continue;
+            }
             if revision.scope != Scope::Landed {
                 continue;
             }
@@ -179,7 +209,7 @@ impl Ledger {
                     .checked_sub(1)
                     .and_then(|i| self.jobs.get(i as usize));
                 ensure!(
-                    original.is_some_and(|first| first.candidate().is_none()
+                    original.is_some_and(|first| !first.is_prepare_candidate()
                         && first.identity.attempt == 1
                         && first.job_id < job.job_id
                         && same_landing(&first.identity.revision, revision))
@@ -193,7 +223,8 @@ impl Ledger {
                 entry.job_id == job.job_id
                     && id.run_id == job.job_id
                     && id.attempt == 1
-                    && revision.git_ref == MAIN
+                    && (revision.git_ref == MAIN
+                        || (job.preparation.is_none() && revision.git_ref == "refs/heads/master"))
                     && entry.repo == revision.repo
                     && entry.before == revision.prior_sha
                     && entry.after == revision.sha
@@ -210,7 +241,7 @@ impl Ledger {
     fn find(&self, query: &Selector) -> Option<&Job> {
         self.jobs.iter().rev().find(|job| {
             let r = &job.identity.revision;
-            job.candidate().is_none()
+            !job.is_prepare_candidate()
                 && query.repo == r.repo
                 && query.git_ref == r.git_ref
                 && query.scope == r.scope
@@ -226,7 +257,7 @@ impl Ledger {
         let next_id = self.jobs.len() as u64 + 1;
         let previous = self.jobs.iter_mut().rev().find(|job| {
             let r = &job.identity.revision;
-            job.candidate().is_none()
+            !job.is_prepare_candidate()
                 && r.repo == revision.repo
                 && r.scope == revision.scope
                 && r.git_ref == revision.git_ref
@@ -289,6 +320,9 @@ impl Ledger {
             },
             state: State::Queued,
             reason: String::new(),
+            kind: None,
+            prepare_detail: None,
+            cancelled: None,
         };
         self.jobs.push(job.clone());
         Ok(job)
@@ -304,8 +338,12 @@ pub struct Proof {
 
 pub struct Engine {
     pub data: PathBuf,
+    pub etc: PathBuf,
+    pub bin: PathBuf,
+    pub trust_mode: TrustMode,
     pub registry: Registry,
     key: Ed25519KeyPair,
+    legacy_pubkeys: Vec<LegacyPubkey>,
     pub owner: Option<u32>,
     pub builder: u32,
     binary: String,
@@ -315,16 +353,18 @@ pub struct Engine {
 }
 
 struct Installation {
+    layout: RuntimeLayout,
     registry: Registry,
     key: Ed25519KeyPair,
+    legacy_pubkeys: Vec<LegacyPubkey>,
     owner: u32,
     builder: u32,
     binary: String,
 }
 
-fn check_installed_binary() -> Result<()> {
-    root_owned(Path::new(BIN), false)?;
-    let binary = fs::metadata(BIN)?;
+fn check_installed_binary(bin: &Path, expected_uid: u32) -> Result<()> {
+    trusted_owned(bin, false, expected_uid)?;
+    let binary = fs::metadata(bin)?;
     let active = fs::metadata("/proc/self/exe")?;
     ensure!(
         binary.dev() == active.dev() && binary.ino() == active.ino(),
@@ -334,36 +374,29 @@ fn check_installed_binary() -> Result<()> {
 }
 
 impl Installation {
-    fn read() -> Result<Self> {
-        ensure!(
-            rustix::process::geteuid().is_root(),
-            "coordinator requires root"
-        );
-        let data = Path::new(DATA);
-        let etc = Path::new(ETC);
+    fn read_layout(layout: RuntimeLayout) -> Result<Self> {
+        let expected_uid = layout.expected_uid();
+        let data = &layout.data;
+        let etc = &layout.etc;
         for dir in [
-            etc,
-            data,
+            etc.as_path(),
+            data.as_path(),
             &data.join("jobs"),
             &data.join("mirrors"),
             &data.join("receipts"),
             &data.join("cache"),
             &data.join("cache/targets"),
         ] {
-            root_owned(dir, true)?;
+            trusted_owned(dir, true, expected_uid)?;
         }
         let config = etc.join("repos.toml");
-        root_owned(&config, false)?;
-        for dir in Path::new(BIN).ancestors().skip(1) {
-            root_owned(dir, true)?;
+        trusted_owned(&config, false, expected_uid)?;
+        for dir in layout.bin.ancestors().skip(1) {
+            trusted_ancestor(dir, expected_uid)?;
         }
-        check_installed_binary()?;
+        check_installed_binary(&layout.bin, expected_uid)?;
         let registry = Registry::read(&config)?;
-        let owner_user = registry.resolved_owner_user()?;
-        let builder_user = registry.resolved_builder_user();
-        let owner = uid(&owner_user)?;
-        let builder = uid(&builder_user)?;
-        ensure!(owner != builder, "builder must not be owner");
+        let (owner, builder) = registry.resolve_accounts(layout.mode)?;
         registry.check_sources(&registry.resolved_source_root()?)?;
         for repo in registry.repos.values() {
             if let Some(fetch) = &repo.network_fetch {
@@ -376,10 +409,12 @@ impl Installation {
         }
         Ok(Self {
             registry,
-            key: load_key(etc)?,
+            key: load_key_for_uid(etc, expected_uid)?,
+            legacy_pubkeys: load_legacy_pubkeys(etc, Some(expected_uid))?,
             owner,
             builder,
             binary: hash_file(Path::new("/proc/self/exe"))?,
+            layout,
         })
     }
 
@@ -395,7 +430,14 @@ impl Installation {
         if receipts {
             let mut audit = ReceiptAudit::default();
             for job in ledger.jobs {
-                self.registry.repo(&job.identity.revision.repo)?;
+                if job.is_legacy_prepare() {
+                    audit.skipped_legacy_prepare += 1;
+                    continue;
+                }
+                if self.registry.repo(&job.identity.revision.repo).is_err() {
+                    audit.skipped_unregistered += 1;
+                    continue;
+                }
                 match job.state {
                     State::Queued | State::Running => audit.skipped_active += 1,
                     State::Superseded => audit.skipped_superseded += 1,
@@ -407,7 +449,12 @@ impl Installation {
                     }
                     State::Passed | State::Failed => {
                         let receipt = job
-                            .authenticate(data, &self.registry, self.key.public_key().as_ref())
+                            .authenticate(
+                                data,
+                                &self.registry,
+                                self.key.public_key().as_ref(),
+                                &self.legacy_pubkeys,
+                            )
                             .with_context(|| format!("checking receipt for job {}", job.job_id))?;
                         ensure!(
                             (receipt.payload.verdict == Verdict::Passed)
@@ -441,29 +488,71 @@ struct ReceiptAudit {
     unsigned_failures: usize,
     skipped_active: usize,
     skipped_superseded: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_legacy_prepare: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    skipped_unregistered: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Engine {
     pub fn preflight(receipts: bool) -> Result<Value> {
-        Installation::read()?.inspect(Path::new(DATA), receipts)
+        let layout = RuntimeLayout::resolve()?;
+        let data = layout.data.clone();
+        Installation::read_layout(layout)?.inspect(&data, receipts)
     }
 
-    pub fn production() -> Result<Self> {
-        let install = Installation::read()?;
-        Self::open(
-            Path::new(DATA),
+    pub fn production_with_layout(layout: RuntimeLayout) -> Result<Self> {
+        let install = Installation::read_layout(layout)?;
+        Self::open_configured(
+            &install.layout.data,
+            install.layout.etc,
+            install.layout.bin,
+            install.layout.mode,
             install.registry,
             install.key,
+            install.legacy_pubkeys,
             Some(install.owner),
             install.builder,
             install.binary,
         )
     }
 
+    #[cfg(test)]
     pub fn open(
         data: &Path,
         registry: Registry,
         key: Ed25519KeyPair,
+        owner: Option<u32>,
+        builder: u32,
+        binary: String,
+    ) -> Result<Self> {
+        Self::open_configured(
+            data,
+            PathBuf::from(ETC),
+            PathBuf::from(BIN),
+            TrustMode::Root,
+            registry,
+            key,
+            Vec::new(),
+            owner,
+            builder,
+            binary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_configured(
+        data: &Path,
+        etc: PathBuf,
+        bin: PathBuf,
+        trust_mode: TrustMode,
+        registry: Registry,
+        key: Ed25519KeyPair,
+        legacy_pubkeys: Vec<LegacyPubkey>,
         owner: Option<u32>,
         builder: u32,
         binary: String,
@@ -476,8 +565,12 @@ impl Engine {
             .collect();
         let engine = Self {
             data: data.to_owned(),
+            etc,
+            bin,
+            trust_mode,
             registry,
             key,
+            legacy_pubkeys,
             owner,
             builder,
             binary,
@@ -493,6 +586,178 @@ impl Engine {
         }
         engine.refresh_policies()?;
         Ok(engine)
+    }
+
+    pub fn audit_history(
+        data_dir: &Path,
+        etc_dir: &Path,
+        extra_legacy_pubkeys: &[PathBuf],
+    ) -> Result<(Value, bool)> {
+        let ledger = Ledger::read(data_dir)?;
+        let active_pub_path = etc_dir.join("ci-signer.pub");
+        let active_pubkey = if active_pub_path.try_exists()? {
+            Some(load_pubkey_file(&active_pub_path, None)?)
+        } else {
+            None
+        };
+        let mut legacy = load_legacy_pubkeys(etc_dir, None)?;
+        for path in extra_legacy_pubkeys {
+            let bytes = load_pubkey_file(path, None)?;
+            if !legacy.iter().any(|k| k.bytes == bytes) {
+                legacy.push(LegacyPubkey {
+                    path: path.clone(),
+                    bytes,
+                });
+            }
+        }
+        ensure!(
+            active_pubkey.is_some() || !legacy.is_empty(),
+            "no trusted public keys found in {} or via --legacy-pubkey",
+            etc_dir.display()
+        );
+
+        let mut repos_seen = std::collections::BTreeSet::new();
+        let mut jobs_by_id = std::collections::BTreeMap::new();
+        for job in &ledger.jobs {
+            repos_seen.insert(job.identity.revision.repo.clone());
+            jobs_by_id.insert(job.job_id, job);
+        }
+        for landing in &ledger.landings {
+            repos_seen.insert(landing.repo.clone());
+        }
+
+        let mut receipt_files: Vec<(String, PathBuf)> = Vec::new();
+        let receipts_dir = data_dir.join("receipts");
+        if receipts_dir.try_exists()? {
+            let mut repo_dirs = Vec::new();
+            for entry in fs::read_dir(&receipts_dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    let repo = entry.file_name().to_string_lossy().into_owned();
+                    repos_seen.insert(repo.clone());
+                    repo_dirs.push((repo, entry.path()));
+                }
+            }
+            repo_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            for (repo, dir) in repo_dirs {
+                let mut files = Vec::new();
+                for item in fs::read_dir(&dir)? {
+                    let item = item?;
+                    let path = item.path();
+                    if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                        files.push(path);
+                    }
+                }
+                files.sort();
+                for path in files {
+                    receipt_files.push((repo.clone(), path));
+                }
+            }
+        }
+
+        let mut receipts_total = 0usize;
+        let mut receipts_verified_active = 0usize;
+        let mut receipts_verified_legacy = 0usize;
+        let mut receipts_failed = 0usize;
+        let mut failures: Vec<Value> = Vec::new();
+        let mut verified_jobs = std::collections::BTreeSet::new();
+
+        for (repo, path) in receipt_files {
+            receipts_total += 1;
+            let verify_one = || -> Result<(u64, VerifiedWith)> {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .context("invalid receipt filename")?;
+                let job_id: u64 = stem.parse().context("non-numeric receipt job_id")?;
+                let job = jobs_by_id
+                    .get(&job_id)
+                    .copied()
+                    .with_context(|| format!("orphan receipt for unknown job {job_id}"))?;
+                ensure!(
+                    job.identity.revision.repo == repo,
+                    "receipt repo directory {repo} disagrees with ledger repo {}",
+                    job.identity.revision.repo
+                );
+                let meta = path.symlink_metadata()?;
+                ensure!(
+                    meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o777 == 0o600,
+                    "untrusted receipt metadata on {}",
+                    path.display()
+                );
+                let raw = fs::read(&path)?;
+                let signed: Receipt = serde_json::from_slice(&raw)?;
+                ensure!(
+                    serde_json::from_slice::<Value>(&raw)? == serde_json::to_value(&signed)?,
+                    "invalid receipt shape"
+                );
+                let require_artifacts =
+                    signed.payload.rust_sha256.is_some() || signed.payload.web_sha256.is_some();
+                let verified_with = signed.verify_with_keys(
+                    active_pubkey.as_deref(),
+                    &legacy,
+                    &job.identity,
+                    require_artifacts,
+                    None,
+                )?;
+                ensure!(
+                    (signed.payload.verdict == Verdict::Passed) == (job.state == State::Passed),
+                    "receipt verdict disagrees with ledger state for job {job_id}"
+                );
+                ensure!(
+                    signed.payload.job_id.is_none_or(|id| id == job.job_id),
+                    "receipt job_id mismatch for job {job_id}"
+                );
+                Ok((job_id, verified_with))
+            };
+            match verify_one() {
+                Ok((job_id, VerifiedWith::Active)) => {
+                    receipts_verified_active += 1;
+                    verified_jobs.insert(job_id);
+                }
+                Ok((job_id, VerifiedWith::Legacy(_))) => {
+                    receipts_verified_legacy += 1;
+                    verified_jobs.insert(job_id);
+                }
+                Err(err) => {
+                    receipts_failed += 1;
+                    failures.push(json!({
+                        "repo": repo,
+                        "path": path,
+                        "error": format!("{err:#}"),
+                    }));
+                }
+            }
+        }
+
+        let passed_jobs_missing_receipt = ledger
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.state == State::Passed
+                    && !job.is_prepare_candidate()
+                    && !verified_jobs.contains(&job.job_id)
+            })
+            .count();
+
+        let ok = receipts_failed == 0 && passed_jobs_missing_receipt == 0;
+        let report = json!({
+            "ok": ok,
+            "data_dir": data_dir,
+            "etc_dir": etc_dir,
+            "active_pubkey_loaded": active_pubkey.is_some(),
+            "legacy_pubkeys_loaded": legacy.len(),
+            "jobs_total": ledger.jobs.len(),
+            "landings_total": ledger.landings.len(),
+            "receipts_total": receipts_total,
+            "receipts_verified_active": receipts_verified_active,
+            "receipts_verified_legacy": receipts_verified_legacy,
+            "receipts_failed": receipts_failed,
+            "passed_jobs_missing_receipt": passed_jobs_missing_receipt,
+            "repos_seen": repos_seen.into_iter().collect::<Vec<_>>(),
+            "failures": failures,
+        });
+        Ok((report, ok))
     }
 
     fn policy(&self, repo: &Repo) -> Result<String> {
@@ -620,8 +885,12 @@ impl Engine {
     }
 
     fn read_receipt(&self, job: &Job) -> Result<Receipt> {
-        let signed =
-            job.authenticate(&self.data, &self.registry, self.key.public_key().as_ref())?;
+        let signed = job.authenticate(
+            &self.data,
+            &self.registry,
+            self.key.public_key().as_ref(),
+            &self.legacy_pubkeys,
+        )?;
         let repo = self.registry.repo(&job.identity.revision.repo)?;
         let require_artifacts = repo.requires_sealed_artifacts(job.identity.revision.scope);
         if signed.payload.verdict == Verdict::Passed {
@@ -697,14 +966,15 @@ impl Engine {
             }
         }
         if self.owner.is_some() {
-            let path = Path::new(ETC).join("repos.toml");
-            root_owned(&path, false)?;
+            let expected_uid = self.trust_mode.expected_uid();
+            let path = self.etc.join("repos.toml");
+            trusted_owned(&path, false, expected_uid)?;
             let current = Registry::read(&path)?;
             ensure!(
                 serde_json::to_vec(current.repo(&r.repo)?)? == serde_json::to_vec(repo)?,
                 "installed policy changed, restart coordinator"
             );
-            check_installed_binary()?;
+            check_installed_binary(&self.bin, expected_uid)?;
         }
         Ok(self.policy_at(&r.repo, &r.sha)? == r.policy_sha256
             && ((!require_tip && r.scope == Scope::Landed)
@@ -1088,7 +1358,7 @@ impl Engine {
                 .rev()
                 .find(|job| {
                     let prev = &job.identity.revision;
-                    job.candidate().is_none()
+                    !job.is_prepare_candidate()
                         && prev.repo == r.repo
                         && prev.scope == Scope::Landed
                         && prev.git_ref == MAIN

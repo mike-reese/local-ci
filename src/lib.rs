@@ -16,7 +16,7 @@ mod verdict;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use config::{atomic, default_source_root, home, Registry, Repo, MAIN};
+use config::{atomic, default_source_root, home, Registry, Repo, RuntimeLayout, MAIN};
 use engine::{Selector, State};
 use ipc::{Client, Message};
 use receipt::Scope;
@@ -106,7 +106,24 @@ enum Action {
         #[arg(long)]
         receipts: bool,
     },
-    Daemon,
+    /// Generate a new Ed25519 CI signing keypair without overwriting an existing key
+    InitKey {
+        #[arg(long)]
+        etc: Option<PathBuf>,
+    },
+    /// Read-only audit of ledger history and every signed receipt on disk
+    AuditHistory {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long)]
+        etc_dir: Option<PathBuf>,
+        #[arg(long)]
+        legacy_pubkey: Vec<PathBuf>,
+    },
+    Daemon {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     Worker {
         job_id: u64,
     },
@@ -125,6 +142,10 @@ enum Action {
         dry_run: bool,
         #[arg(long)]
         all: bool,
+        #[arg(long)]
+        max_total_bytes: Option<u64>,
+        #[arg(long)]
+        keep_newest_per_repo: Option<usize>,
     },
     Doctor(Doctor),
     EnsureRunner(Doctor),
@@ -389,8 +410,25 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
             );
             return Ok((engine::Engine::preflight(receipts)?, true));
         }
-        Action::Daemon => {
-            ipc::daemon()?;
+        Action::InitKey { etc } => {
+            let dir = match etc {
+                Some(path) => path,
+                None => RuntimeLayout::resolve()?.etc,
+            };
+            return Ok((receipt::init_key(&dir)?, true));
+        }
+        Action::AuditHistory {
+            data_dir,
+            etc_dir,
+            legacy_pubkey,
+        } => {
+            let layout = RuntimeLayout::resolve()?;
+            let data = data_dir.unwrap_or(layout.data);
+            let etc = etc_dir.unwrap_or(layout.etc);
+            return engine::Engine::audit_history(&data, &etc, &legacy_pubkey);
+        }
+        Action::Daemon { socket } => {
+            ipc::daemon(socket.as_deref())?;
             return Ok((Value::Null, true));
         }
         Action::WorkerSteps {
@@ -410,7 +448,9 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
     }
     let config = match cli.config {
         Some(p) => p,
-        None => home()?.join(".config/local-ci/repos.toml"),
+        None => RuntimeLayout::resolve()
+            .map(|l| l.etc.join("repos.toml"))
+            .unwrap_or_else(|_| PathBuf::from(config::ETC).join("repos.toml")),
     };
     let dir = match cli.state_dir {
         Some(p) => p,
@@ -446,7 +486,9 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
     let response = match cli.action {
         Action::Direct(_)
         | Action::Preflight { .. }
-        | Action::Daemon
+        | Action::InitKey { .. }
+        | Action::AuditHistory { .. }
+        | Action::Daemon { .. }
         | Action::Worker { .. }
         | Action::WorkerSteps { .. }
         | Action::HookPostTool
@@ -538,12 +580,34 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
             let success = !matches!(out["state"].as_str(), Some("behind" | "diverged"));
             return Ok((out, success));
         }
-        Action::Gc { repo, dry_run, all } => {
-            let mut out = serde_json::Map::new();
-            for repo in names(&repo, all)? {
-                out.insert(repo.clone(), client.call(Message::Gc { repo, dry_run })?);
+        Action::Gc {
+            repo,
+            dry_run,
+            all,
+            max_total_bytes,
+            keep_newest_per_repo,
+        } => {
+            if all && (max_total_bytes.is_some() || keep_newest_per_repo.is_some()) {
+                client.call(Message::GcAll {
+                    dry_run,
+                    max_total_bytes,
+                    keep_newest_per_repo,
+                })?
+            } else {
+                let mut out = serde_json::Map::new();
+                for repo in names(&repo, all)? {
+                    out.insert(
+                        repo.clone(),
+                        client.call(Message::Gc {
+                            repo,
+                            dry_run,
+                            max_bytes: max_total_bytes,
+                            keep_newest: keep_newest_per_repo,
+                        })?,
+                    );
+                }
+                Value::Object(out)
             }
-            Value::Object(out)
         }
         Action::Doctor(opts) | Action::EnsureRunner(opts) => {
             let mut out = serde_json::Map::new();

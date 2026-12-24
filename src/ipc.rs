@@ -1,14 +1,15 @@
-use crate::config::{hash_file, SOCKET};
+use crate::config::{hash_file, RuntimeLayout, TrustMode, SOCKET};
 use crate::engine::{Attempt, Engine, Job, Prepare, Proof, Publication, Selector};
 use crate::{gc, vcs};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::FromRawFd;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,6 +60,17 @@ pub enum Message {
     Gc {
         repo: String,
         dry_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_newest: Option<usize>,
+    },
+    GcAll {
+        dry_run: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_total_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_newest_per_repo: Option<usize>,
     },
     Doctor {
         repo: String,
@@ -86,9 +98,13 @@ pub(crate) fn dispatch(
     allowed: u32,
     request: Message,
 ) -> Result<(Value, Option<File>)> {
+    let user_mode = engine.trust_mode == TrustMode::User;
     match request {
         Message::BootstrapMain { .. } | Message::RecordLanding { .. } => {
-            ensure!(uid == 0, "landing publication requires root")
+            ensure!(
+                uid == 0 || (user_mode && uid == allowed),
+                "landing publication requires root"
+            )
         }
         Message::Lookup { .. } | Message::Status { .. } => {
             ensure!(uid == allowed || uid == 0, "unauthorized socket peer")
@@ -145,14 +161,32 @@ pub(crate) fn dispatch(
                 Some(file),
             ));
         }
-        Message::Gc { repo, dry_run } => {
+        Message::Gc {
+            repo,
+            dry_run,
+            max_bytes,
+            keep_newest,
+        } => {
             let cfg = engine.registry.repo(&repo)?;
-            serde_json::to_value(gc::prune(
+            let limit = max_bytes.unwrap_or_else(|| gc::budget(cfg));
+            serde_json::to_value(gc::prune_with_keep(
                 &gc::root(&engine.data, &repo),
-                gc::budget(cfg),
+                limit,
+                keep_newest.unwrap_or(0),
                 dry_run,
             )?)?
         }
+        Message::GcAll {
+            dry_run,
+            max_total_bytes,
+            keep_newest_per_repo,
+        } => serde_json::to_value(gc::prune_all(
+            &engine.data,
+            &engine.registry,
+            max_total_bytes,
+            keep_newest_per_repo.unwrap_or(0),
+            dry_run,
+        )?)?,
     };
     Ok((value, None))
 }
@@ -179,20 +213,51 @@ pub fn serve(mut stream: UnixStream, allowed: u32, engine: &Engine) -> Result<()
     Ok(())
 }
 
-pub fn daemon() -> Result<()> {
-    ensure!(rustix::process::geteuid().is_root(), "daemon requires root");
-    ensure!(
-        std::env::var("LISTEN_PID")? == std::process::id().to_string()
-            && std::env::var("LISTEN_FDS")? == "1",
-        "expected a single systemd socket"
-    );
-    let listener = unsafe { UnixListener::from_raw_fd(3) };
-    rustix::io::fcntl_setfd(&listener, rustix::io::FdFlags::CLOEXEC)?;
-    ensure!(
-        listener.local_addr()?.as_pathname() == Some(Path::new(SOCKET)),
-        "wrong activation socket"
-    );
-    let engine = Arc::new(Engine::production()?);
+pub fn daemon(socket_override: Option<&Path>) -> Result<()> {
+    let mut layout = RuntimeLayout::resolve()?;
+    if let Some(path) = socket_override {
+        ensure!(path.is_absolute(), "--socket must be an absolute path");
+        layout.socket = path.to_path_buf();
+    }
+    let has_listen_fds = std::env::var_os("LISTEN_FDS").is_some();
+    let explicit_socket = socket_override.is_some()
+        || std::env::var_os("LOCAL_CI_SOCKET").is_some_and(|v| !v.is_empty());
+
+    let (listener, engine) = if has_listen_fds || layout.mode == TrustMode::Root || !explicit_socket
+    {
+        ensure!(
+            std::env::var("LISTEN_PID")? == std::process::id().to_string()
+                && std::env::var("LISTEN_FDS")? == "1",
+            "expected a single systemd socket"
+        );
+        let listener = unsafe { UnixListener::from_raw_fd(3) };
+        rustix::io::fcntl_setfd(&listener, rustix::io::FdFlags::CLOEXEC)?;
+        ensure!(
+            listener.local_addr()?.as_pathname() == Some(layout.socket.as_path()),
+            "wrong activation socket"
+        );
+        let engine = Arc::new(Engine::production_with_layout(layout)?);
+        (listener, engine)
+    } else {
+        // User-mode direct bind when --socket or LOCAL_CI_SOCKET is explicitly set
+        // outside systemd socket activation. Load and validate engine first.
+        let socket_path = layout.socket.clone();
+        let engine = Arc::new(Engine::production_with_layout(layout)?);
+        if let Some(parent) = socket_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = socket_path.symlink_metadata() {
+            ensure!(
+                meta.file_type().is_socket(),
+                "refusing to replace non-socket {}",
+                socket_path.display()
+            );
+            fs::remove_file(&socket_path)?;
+        }
+        let listener = UnixListener::bind(&socket_path)?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        (listener, engine)
+    };
     let owner = engine.owner.unwrap();
     for repo in engine.registry.repos.keys() {
         let repo = repo.clone();
@@ -217,19 +282,41 @@ pub fn daemon() -> Result<()> {
 }
 
 pub struct Client {
-    socket: std::path::PathBuf,
+    socket: PathBuf,
     uid: u32,
 }
 
 impl Client {
     pub fn system() -> Self {
+        Self::connect_default()
+    }
+
+    pub fn connect_default() -> Self {
+        let euid = rustix::process::geteuid().as_raw();
+        if let Some(socket) = std::env::var_os("LOCAL_CI_SOCKET").filter(|v| !v.is_empty()) {
+            let path = PathBuf::from(socket);
+            let uid = if path == Path::new(SOCKET) { 0 } else { euid };
+            return Self { socket: path, uid };
+        }
+        let root_socket = Path::new(SOCKET);
+        if root_socket.exists() {
+            return Self {
+                socket: root_socket.to_path_buf(),
+                uid: 0,
+            };
+        }
+        let user_socket = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|dir| PathBuf::from(dir).join("local-ci.sock"))
+            .unwrap_or_else(|| PathBuf::from(format!("/run/user/{euid}/local-ci.sock")));
         Self {
-            socket: SOCKET.into(),
-            uid: 0,
+            socket: user_socket,
+            uid: euid,
         }
     }
+
     #[cfg(test)]
-    pub fn fixture(socket: std::path::PathBuf) -> Self {
+    pub fn fixture(socket: PathBuf) -> Self {
         Self {
             socket,
             uid: rustix::process::geteuid().as_raw(),

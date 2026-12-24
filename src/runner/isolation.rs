@@ -1,9 +1,12 @@
-use super::{plan_dependencies, prepare_mountpoints, success, Request, SandboxPaths};
+use super::{plan_dependencies, prepare_mountpoints, success, Request, SandboxPaths, WORK_ROOT};
+use crate::config::{
+    chown_if_needed, trusted_ancestor, trusted_owned, RuntimeLayout, TrustMode, DATA,
+};
 use anyhow::{ensure, Context, Result};
 use rustix::fs::{open, openat2, Mode, OFlags, ResolveFlags};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{chown, DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,7 +14,7 @@ use std::process::{Command, Stdio};
 pub(crate) fn create_scratch(dir: &Path, builder: u32) -> Result<()> {
     let tmp = dir.join("tmp");
     fs::DirBuilder::new().mode(0o700).create(&tmp)?;
-    chown(tmp, Some(builder), None)?;
+    chown_if_needed(&tmp, builder)?;
     Ok(())
 }
 
@@ -146,6 +149,78 @@ fn namespace(dir: &Path, target: &Path, phase: Phase) -> Result<Command> {
     Ok(command)
 }
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn forbidden_etc_roots(etc: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = vec![PathBuf::from(crate::config::ETC)];
+    if let Some(etc_dir) = etc {
+        roots.push(etc_dir.to_path_buf());
+    }
+    if let Ok(home) = crate::config::home() {
+        roots.push(home.join(".config/local-ci"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(xdg).join("local-ci"));
+    }
+    roots
+}
+
+fn trusted_tools_bin_dir(bin: &Path, data: &Path, etc_roots: &[PathBuf]) -> Option<PathBuf> {
+    let euid = rustix::process::geteuid().as_raw();
+    let candidate = bin
+        .parent()
+        .map(Path::to_path_buf)
+        .or_else(|| crate::config::home().ok().map(|h| h.join(".local/bin")))?;
+    let canon = candidate.canonicalize().ok()?;
+    if canon != candidate {
+        return None;
+    }
+    if ["/usr", "/bin", "/lib", "/lib64", "/tmp", "/run"]
+        .iter()
+        .any(|p| canon.starts_with(p))
+    {
+        return None;
+    }
+    if paths_overlap(&canon, data) || etc_roots.iter().any(|r| paths_overlap(&canon, r)) {
+        return None;
+    }
+    trusted_owned(&canon, true, euid).ok()?;
+    for ancestor in canon.ancestors().skip(1) {
+        trusted_ancestor(ancestor, euid).ok()?;
+    }
+    Some(canon)
+}
+
+pub(crate) fn prepare_for_worker(
+    layout: &RuntimeLayout,
+    dir: &Path,
+    req: &Request,
+    bin: &Path,
+) -> Result<(Command, PathBuf)> {
+    if let Some(fetch) = &req.network_fetch {
+        let (program, args) = fetch.argv()?;
+        let paths = SandboxPaths::canonical();
+        let mut command = namespace(dir, &req.target, Phase::Fetch)?;
+        success(
+            command
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", "/tmp")
+                .env("TMPDIR", "/tmp")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("CARGO_TARGET_DIR", &paths.target)
+                .env("LOCAL_CI_SOURCE_DIR", &paths.src)
+                .args(["--chdir", "/tmp"])
+                .arg("--")
+                .arg(program)
+                .args(args),
+        )?;
+    }
+    sandbox_with_worker(layout, dir, &req.target, req.pnpm, Some(bin))
+}
+
+#[cfg(test)]
 pub(crate) fn prepare(data: &Path, dir: &Path, req: &Request) -> Result<Command> {
     if let Some(fetch) = &req.network_fetch {
         let (program, args) = fetch.argv()?;
@@ -168,10 +243,30 @@ pub(crate) fn prepare(data: &Path, dir: &Path, req: &Request) -> Result<Command>
     sandbox(data, dir, &req.target, req.pnpm)
 }
 
+#[cfg(test)]
 pub(crate) fn sandbox(data: &Path, dir: &Path, target: &Path, pnpm: bool) -> Result<Command> {
+    let layout = RuntimeLayout {
+        mode: TrustMode::current(),
+        data: data.to_path_buf(),
+        etc: PathBuf::from(crate::config::ETC),
+        socket: PathBuf::from(crate::config::SOCKET),
+        bin: PathBuf::from(crate::config::BIN),
+    };
+    Ok(sandbox_with_worker(&layout, dir, target, pnpm, None)?.0)
+}
+
+fn sandbox_with_worker(
+    layout: &RuntimeLayout,
+    dir: &Path,
+    target: &Path,
+    pnpm: bool,
+    worker_bin: Option<&Path>,
+) -> Result<(Command, PathBuf)> {
+    let data = &layout.data;
     let paths = SandboxPaths::canonical();
     let plan = plan_dependencies(data, &paths.out, pnpm)?;
     prepare_mountpoints(&dir.join("out"), target, &paths.out, &plan)?;
+    let etc_roots = forbidden_etc_roots(Some(&layout.etc));
     let mut command = namespace(dir, target, Phase::Build)?;
     command
         .arg("--ro-bind")
@@ -185,6 +280,32 @@ pub(crate) fn sandbox(data: &Path, dir: &Path, target: &Path, pnpm: bool) -> Res
         .arg(&paths.cargo_registry_src);
     for (src, dest) in &plan.ro_binds {
         command.arg("--ro-bind").arg(src).arg(dest);
+    }
+    let sandbox_bin = if let Some(bin) = worker_bin {
+        if bin.starts_with("/usr/") || bin.starts_with("/bin/") {
+            bin.to_path_buf()
+        } else {
+            let mounted = PathBuf::from(WORK_ROOT).join("local-ci");
+            command.arg("--ro-bind").arg(bin).arg(&mounted);
+            mounted
+        }
+    } else {
+        PathBuf::from(crate::config::BIN)
+    };
+    if let Some(bin) = worker_bin {
+        if let Some(tools_dir) = trusted_tools_bin_dir(bin, data, &etc_roots) {
+            command
+                .arg("--ro-bind")
+                .arg(&tools_dir)
+                .arg(&tools_dir)
+                .env("LOCAL_CI_TOOLS_BIN", &tools_dir);
+        }
+    }
+    if data != Path::new(DATA) {
+        command.env("LOCAL_CI_DATA_DIR", data);
+    }
+    if layout.mode == TrustMode::User {
+        command.env("LOCAL_CI_USER_MODE", "1");
     }
     for key in [
         "LOCAL_CI_BUILDER_USER",
@@ -205,11 +326,12 @@ pub(crate) fn sandbox(data: &Path, dir: &Path, target: &Path, pnpm: bool) -> Res
                     && path.is_dir()
                     && !path.starts_with("/tmp")
                     && !path.starts_with("/run")
+                    && !etc_roots.iter().any(|r| paths_overlap(&path, r))
                     && !["jobs", "cache/targets", "cache/dependencies"]
                         .iter()
                         .any(|key| {
                             let protected = data.join(key);
-                            path.starts_with(&protected) || protected.starts_with(&path)
+                            paths_overlap(&path, &protected)
                         }),
                 "invalid service cache path for {key}"
             );
@@ -220,5 +342,5 @@ pub(crate) fn sandbox(data: &Path, dir: &Path, target: &Path, pnpm: bool) -> Res
         }
     }
     command.arg("--chdir").arg(&paths.root).arg("--");
-    Ok(command)
+    Ok((command, sandbox_bin))
 }

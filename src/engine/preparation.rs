@@ -242,7 +242,7 @@ impl Job {
 impl Ledger {
     fn prior_job(&self, repo: &str) -> Option<&Job> {
         self.jobs.iter().rev().find(|job| {
-            job.candidate().is_none()
+            !job.is_prepare_candidate()
                 && job.identity.revision.scope == Scope::Landed
                 && job.identity.revision.repo == repo
         })

@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{ArtifactSpec, DeployRules, PublishConfig};
 use crate::ipc::{self, Client, Message};
+use crate::receipt::load_key;
 use crate::{execute, Cli};
 use anyhow::anyhow;
 use clap::Parser;
@@ -3527,8 +3528,16 @@ fn scratch_refuses_shared_or_substituted_paths_and_cleanup_preserves_foreign_dat
 fn preflight_validates_storage_without_reconciling_a_running_job() -> Result<()> {
     let f = Fixture::new("app")?;
     let install = Installation {
+        layout: RuntimeLayout {
+            mode: TrustMode::Root,
+            data: f.data.clone(),
+            etc: f.root.path().to_path_buf(),
+            socket: f.socket.clone(),
+            bin: PathBuf::from(BIN),
+        },
         registry: f.engine.registry.clone(),
         key: key(),
+        legacy_pubkeys: Vec::new(),
         owner: owner(),
         builder: owner() + 1,
         binary: digest(b"runner"),
@@ -3862,8 +3871,16 @@ fn smart_gate_never_falls_back_to_an_older_pass_after_a_retry() -> Result<()> {
 fn preflight_authenticates_history_without_changing_any_attempt() -> Result<()> {
     let f = Fixture::new("example")?;
     let mut install = Installation {
+        layout: RuntimeLayout {
+            mode: TrustMode::Root,
+            data: f.data.clone(),
+            etc: f.root.path().to_path_buf(),
+            socket: f.socket.clone(),
+            bin: PathBuf::from(BIN),
+        },
         registry: f.engine.registry.clone(),
         key: key(),
+        legacy_pubkeys: Vec::new(),
         owner: owner(),
         builder: owner() + 1,
         binary: digest(b"runner"),
@@ -3889,6 +3906,447 @@ fn preflight_authenticates_history_without_changing_any_attempt() -> Result<()> 
     fs::remove_file(f.engine.path(&job))?;
     assert!(install.inspect(&f.data, true).is_err());
     assert_eq!(fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn legacy_job_fields_parse_roundtrip_and_still_reject_unknown_fields() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let sha1 = "1".repeat(40);
+    let sha2 = "2".repeat(40);
+    let sha3 = "3".repeat(40);
+    let tree1 = "4".repeat(40);
+    let tree2 = "5".repeat(40);
+    let tree3 = "6".repeat(40);
+    let policy = "7".repeat(64);
+    let raw = json!({
+        "landings": [
+            {"repo": "legacy-master", "before": sha1, "after": sha2, "job_id": 1},
+            {"repo": "example", "before": sha1, "after": sha2, "job_id": 3}
+        ],
+        "jobs": [
+            {
+                "job_id": 1,
+                "identity": {
+                    "revision": {
+                        "repo": "legacy-master",
+                        "scope": "landed",
+                        "git_ref": "refs/heads/master",
+                        "sha": sha2,
+                        "tree": tree1,
+                        "prior_sha": sha1,
+                        "policy_sha256": policy
+                    },
+                    "run_id": 1,
+                    "attempt": 1
+                },
+                "state": "passed",
+                "reason": ""
+            },
+            {
+                "job_id": 2,
+                "kind": {"prepare": {"base_sha": sha2, "diff_base": sha2, "consumed_by_job_id": null}},
+                "prepare_detail": "rejected",
+                "cancelled": true,
+                "identity": {
+                    "revision": {
+                        "repo": "example",
+                        "scope": "landed",
+                        "git_ref": "refs/heads/main",
+                        "sha": sha3,
+                        "tree": tree2,
+                        "prior_sha": sha2,
+                        "policy_sha256": policy
+                    },
+                    "run_id": 2,
+                    "attempt": 1
+                },
+                "state": "failed",
+                "reason": "candidate checks failed"
+            },
+            {
+                "job_id": 3,
+                "identity": {
+                    "revision": {
+                        "repo": "example",
+                        "scope": "landed",
+                        "git_ref": "refs/heads/main",
+                        "sha": sha2,
+                        "tree": tree3,
+                        "prior_sha": sha1,
+                        "policy_sha256": policy
+                    },
+                    "run_id": 3,
+                    "attempt": 1
+                },
+                "state": "passed",
+                "reason": ""
+            }
+        ]
+    });
+    fs::write(f.data.join("ledger.json"), serde_json::to_vec(&raw)?)?;
+    let ledger = Ledger::read(&f.data)?;
+    assert_eq!(ledger.jobs.len(), 3);
+    assert_eq!(ledger.landings.len(), 2);
+    assert!(ledger.jobs[1].is_legacy_prepare());
+    assert!(!ledger.jobs[2].is_legacy_prepare());
+    let found = ledger
+        .find(&Selector {
+            repo: "example".into(),
+            scope: Scope::Landed,
+            git_ref: MAIN.into(),
+            sha: None,
+            prior_sha: None,
+        })
+        .context("expected landed job")?;
+    assert_eq!(found.job_id, 3);
+
+    // Round-trip preserves legacy fields without adding them to regular jobs.
+    let roundtrip: Value = serde_json::to_value(&ledger)?;
+    assert_eq!(roundtrip["jobs"][1]["kind"], raw["jobs"][1]["kind"]);
+    assert_eq!(roundtrip["jobs"][1]["prepare_detail"], "rejected");
+    assert_eq!(roundtrip["jobs"][1]["cancelled"], true);
+    assert!(roundtrip["jobs"][2].get("kind").is_none());
+    assert!(roundtrip["jobs"][2].get("prepare_detail").is_none());
+    assert!(roundtrip["jobs"][2].get("cancelled").is_none());
+
+    // Unknown fields remain rejected by deny_unknown_fields.
+    let mut bad = raw;
+    bad["jobs"][0]["rogue_field"] = json!(true);
+    fs::write(f.data.join("ledger.json"), serde_json::to_vec(&bad)?)?;
+    assert!(Ledger::read(&f.data).is_err());
+    Ok(())
+}
+
+#[test]
+fn multi_pubkey_verifies_v1_legacy_and_v2_active_and_rejects_v2_legacy() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let etc = tmp.path().join("etc");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&etc)?;
+    fs::create_dir_all(data.join("receipts/legacy-repo"))?;
+    fs::create_dir_all(data.join("receipts/active-repo"))?;
+
+    // Active key via init_key; second init_key must refuse to overwrite.
+    let init = crate::receipt::init_key(&etc)?;
+    assert_eq!(init["ok"], true);
+    assert!(crate::receipt::init_key(&etc).is_err());
+    let active_key = crate::receipt::load_key_for_uid(&etc, owner())?;
+
+    // Legacy key placed in etc/legacy-pubkeys/root.pub.
+    let legacy_key = Ed25519KeyPair::from_seed_unchecked(&[42; 32]).unwrap();
+    let legacy_dir = etc.join("legacy-pubkeys");
+    fs::create_dir_all(&legacy_dir)?;
+    let legacy_pub_path = legacy_dir.join("root.pub");
+    atomic(&legacy_pub_path, legacy_key.public_key().as_ref(), 0o644)?;
+    let loaded_legacy = crate::receipt::load_legacy_pubkeys(&etc, Some(owner()))?;
+    assert_eq!(loaded_legacy.len(), 1);
+
+    let sha1 = "a".repeat(40);
+    let sha2 = "b".repeat(40);
+    let tree = "c".repeat(40);
+    let policy = "d".repeat(64);
+    let id1 = Identity {
+        run_id: 1,
+        attempt: 1,
+        revision: Revision {
+            repo: "legacy-repo".into(),
+            scope: Scope::Landed,
+            git_ref: "refs/heads/master".into(),
+            sha: sha2.clone(),
+            tree: tree.clone(),
+            prior_sha: sha1.clone(),
+            policy_sha256: policy.clone(),
+        },
+    };
+    let raw_v1 = format!(
+        r#"{{"version":1,"repo":"legacy-repo","scope":"landed","git_ref":"refs/heads/master","sha":"{sha2}","tree":"{tree}","prior_sha":"{sha1}","run_id":1,"attempt":1,"policy_sha256":"{policy}","issued_at":1,"verdict":"passed","rust_sha256":null,"web_sha256":null}}"#
+    );
+    let sig_v1 = hex::encode(legacy_key.sign(raw_v1.as_bytes()).as_ref());
+    let receipt_v1: Receipt =
+        serde_json::from_str(&format!(r#"{{"payload":{raw_v1},"signature":"{sig_v1}"}}"#))?;
+
+    let verified = receipt_v1.verify_with_keys(
+        Some(active_key.public_key().as_ref()),
+        &loaded_legacy,
+        &id1,
+        false,
+        None,
+    )?;
+    assert_eq!(verified, VerifiedWith::Legacy(legacy_pub_path.clone()));
+
+    let id2 = Identity {
+        run_id: 2,
+        attempt: 1,
+        revision: Revision {
+            repo: "active-repo".into(),
+            scope: Scope::Landed,
+            git_ref: MAIN.into(),
+            sha: sha2.clone(),
+            tree: tree.clone(),
+            prior_sha: sha1.clone(),
+            policy_sha256: policy.clone(),
+        },
+    };
+    let receipt_v2 = Receipt::issue(
+        &active_key,
+        &id2,
+        Verdict::Passed,
+        None,
+        false,
+        crate::receipt::Evidence {
+            preparation: None,
+            job_id: 2,
+            runner_binary_sha256: digest(b"runner"),
+            gate: None,
+        },
+    )?;
+    assert_eq!(
+        receipt_v2.verify_with_keys(
+            Some(active_key.public_key().as_ref()),
+            &loaded_legacy,
+            &id2,
+            false,
+            None,
+        )?,
+        VerifiedWith::Active
+    );
+
+    // Legacy key MUST NOT verify a version 2 receipt.
+    let v2_signed_by_legacy = Receipt::issue(
+        &legacy_key,
+        &id2,
+        Verdict::Passed,
+        None,
+        false,
+        crate::receipt::Evidence {
+            preparation: None,
+            job_id: 2,
+            runner_binary_sha256: digest(b"runner"),
+            gate: None,
+        },
+    )?;
+    assert!(v2_signed_by_legacy
+        .verify_with_keys(
+            Some(active_key.public_key().as_ref()),
+            &loaded_legacy,
+            &id2,
+            false,
+            None,
+        )
+        .is_err());
+
+    // Write ledger + receipts and run read-only audit_history.
+    let ledger = Ledger {
+        landings: vec![
+            Landing {
+                repo: "legacy-repo".into(),
+                before: sha1.clone(),
+                after: sha2.clone(),
+                job_id: 1,
+            },
+            Landing {
+                repo: "active-repo".into(),
+                before: sha1,
+                after: sha2,
+                job_id: 2,
+            },
+        ],
+        jobs: vec![
+            Job {
+                job_id: 1,
+                identity: id1,
+                state: State::Passed,
+                reason: String::new(),
+                preparation: None,
+                kind: None,
+                prepare_detail: None,
+                cancelled: None,
+            },
+            Job {
+                job_id: 2,
+                identity: id2,
+                state: State::Passed,
+                reason: String::new(),
+                preparation: None,
+                kind: None,
+                prepare_detail: None,
+                cancelled: None,
+            },
+        ],
+    };
+    atomic(
+        &data.join("ledger.json"),
+        &serde_json::to_vec(&ledger)?,
+        0o600,
+    )?;
+    atomic(
+        &data.join("receipts/legacy-repo/1.json"),
+        &serde_json::to_vec(&receipt_v1)?,
+        0o600,
+    )?;
+    atomic(
+        &data.join("receipts/active-repo/2.json"),
+        &serde_json::to_vec(&receipt_v2)?,
+        0o600,
+    )?;
+
+    let (report, ok) = Engine::audit_history(&data, &etc, &[])?;
+    assert!(ok, "{report}");
+    assert_eq!(report["jobs_total"], 2);
+    assert_eq!(report["landings_total"], 2);
+    assert_eq!(report["receipts_total"], 2);
+    assert_eq!(report["receipts_verified_active"], 1);
+    assert_eq!(report["receipts_verified_legacy"], 1);
+    assert_eq!(report["receipts_failed"], 0);
+    assert_eq!(report["passed_jobs_missing_receipt"], 0);
+    assert_eq!(report["repos_seen"], json!(["active-repo", "legacy-repo"]));
+    Ok(())
+}
+
+#[test]
+fn bwrap_hides_user_mode_signer_key_and_rejects_etc_cache_overlap() -> Result<()> {
+    if !Path::new("/usr/bin/bwrap").is_file()
+        || !Path::new("/proc/sys/kernel/overflowuid").is_file()
+    {
+        return Ok(());
+    }
+    let root = job_fixture_dir()?;
+    let data = root.path().join("data");
+    let etc = root.path().join("etc");
+    fs::create_dir_all(&etc)?;
+    crate::receipt::init_key(&etc)?;
+    let deps = data.join("cache/dependencies/cargo/registry");
+    for sub in ["index", "cache"] {
+        fs::create_dir_all(deps.join(sub))?;
+        fs::write(deps.join(sub).join("seed"), "ok")?;
+    }
+    let job_dir = data.join("jobs/1");
+    fs::create_dir_all(job_dir.join("src"))?;
+    fs::create_dir_all(job_dir.join("out"))?;
+    runner::create_scratch(&job_dir, owner())?;
+    let target = gc::root(&data, "app").join("a".repeat(64));
+    fs::create_dir_all(&target)?;
+    fs::write(job_dir.join("request.json"), "{}")?;
+
+    let req = runner::Request {
+        job_id: 1,
+        preparing: false,
+        identity: Identity {
+            run_id: 1,
+            attempt: 1,
+            revision: Revision {
+                repo: "app".into(),
+                scope: Scope::Landed,
+                git_ref: MAIN.into(),
+                sha: "a".repeat(40),
+                tree: "b".repeat(40),
+                prior_sha: "c".repeat(40),
+                policy_sha256: "d".repeat(64),
+            },
+        },
+        target,
+        steps: vec![vec!["true".into()]],
+        prior: runner::PriorSeal::default(),
+        pnpm: false,
+        incremental: false,
+        network_fetch: None,
+        verification: None,
+        env: BTreeMap::new(),
+        artifacts: None,
+    };
+    let bin = std::env::current_exe()?;
+    let layout = RuntimeLayout {
+        mode: TrustMode::User,
+        data: data.clone(),
+        etc: etc.clone(),
+        socket: root.path().join("local-ci.sock"),
+        bin: bin.clone(),
+    };
+    let (mut cmd, sandbox_bin) = runner::prepare_for_worker(&layout, &job_dir, &req, &bin)?;
+    assert_eq!(sandbox_bin, PathBuf::from("/tmp/ci/local-ci"));
+    let key_path = etc.join("ci-signer.key");
+    let home_key = crate::config::home()?.join(".config/local-ci/ci-signer.key");
+    let output = cmd
+        .args([
+            "/usr/bin/bash",
+            "-ec",
+            &format!(
+                "test ! -e {:?} && test ! -e /etc/local-ci/ci-signer.key && test ! -e {:?} && test -x /tmp/ci/local-ci",
+                key_path, home_key
+            ),
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "bwrap probe failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn gc_all_honors_max_total_bytes_keep_newest_per_repo_and_leases() -> Result<()> {
+    let f = Fixture::new("alpha")?;
+    let mut cfg = f.engine.registry.clone();
+    let mut beta_repo = cfg.repo("alpha")?.clone();
+    beta_repo.path = f.root.path().join("beta");
+    source(&beta_repo.path)?;
+    cfg.repos.insert("beta".into(), beta_repo);
+
+    let alpha_root = gc::root(&f.data, "alpha");
+    let beta_root = gc::root(&f.data, "beta");
+    let a1 = alpha_root.join("1".repeat(64));
+    let a2 = alpha_root.join("2".repeat(64));
+    let a_leased = alpha_root.join("3".repeat(64));
+    let b1 = beta_root.join("4".repeat(64));
+    let b2 = beta_root.join("5".repeat(64));
+
+    let fill = |dir: &Path| -> Result<()> {
+        let _lease = gc::acquire(dir)?;
+        fs::write(dir.join("blob"), vec![7u8; 64 * 1024])?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        Ok(())
+    };
+    fill(&a1)?;
+    fill(&b1)?;
+    fill(&a2)?;
+    fill(&b2)?;
+    let _active_lease = gc::acquire(&a_leased)?;
+    fs::write(a_leased.join("blob"), vec![7u8; 64 * 1024])?;
+
+    // Dry run must not remove anything.
+    let preview = gc::prune_all(&f.data, &cfg, Some(1), 1, true)?;
+    assert!(preview.dry_run);
+    assert_eq!(preview.keep_newest_per_repo, 1);
+    assert_eq!(preview.max_total_bytes, Some(1));
+    assert_eq!(preview.leased, 1);
+    assert_eq!(preview.removed.len(), 2);
+    assert!(a1.exists() && b1.exists() && a2.exists() && b2.exists() && a_leased.exists());
+
+    // Live run evicts oldest (a1, b1), keeps newest per repo (a2, b2) and leased (a_leased).
+    let actual = gc::prune_all(&f.data, &cfg, Some(1), 1, false)?;
+    assert!(!actual.dry_run);
+    assert_eq!(actual.leased, 1);
+    assert_eq!(actual.removed.len(), 2);
+    assert!(!a1.exists() && !b1.exists());
+    assert!(a2.exists() && b2.exists() && a_leased.exists());
+
+    // Also verify Message::GcAll through IPC dispatch.
+    let (reply, _) = ipc::dispatch(
+        &f.engine,
+        owner(),
+        owner(),
+        ipc::Message::GcAll {
+            dry_run: true,
+            max_total_bytes: Some(64_424_509_440),
+            keep_newest_per_repo: Some(1),
+        },
+    )?;
+    assert_eq!(reply["max_total_bytes"], 64_424_509_440u64);
+    assert_eq!(reply["keep_newest_per_repo"], 1);
+    assert_eq!(reply["leased"], 1);
     Ok(())
 }
 mod preparation;

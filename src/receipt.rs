@@ -1,10 +1,14 @@
-use crate::config::{now, root_owned, slug, MAIN};
-use anyhow::{ensure, Context, Result};
+use crate::config::{now, slug, trusted_owned, MAIN};
+use anyhow::{bail, ensure, Context, Result};
+use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use serde_json::{json, Value};
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -93,11 +97,28 @@ pub fn lower_hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifiedWith {
+    Active,
+    Legacy(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyPubkey {
+    pub path: PathBuf,
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
 pub fn load_key(dir: &Path) -> Result<Ed25519KeyPair> {
+    load_key_for_uid(dir, 0)
+}
+
+pub fn load_key_for_uid(dir: &Path, expected_uid: u32) -> Result<Ed25519KeyPair> {
     let private = dir.join("ci-signer.key");
     let public = dir.join("ci-signer.pub");
-    root_owned(&private, false)?;
-    root_owned(&public, false)?;
+    trusted_owned(&private, false, expected_uid)?;
+    trusted_owned(&public, false, expected_uid)?;
     let meta = private.metadata()?;
     ensure!(
         meta.mode() & 0o7777 == 0o600 && meta.nlink() == 1,
@@ -111,6 +132,106 @@ pub fn load_key(dir: &Path) -> Result<Ed25519KeyPair> {
         "signer public key mismatch"
     );
     Ok(key)
+}
+
+pub fn load_pubkey_file(path: &Path, expected_uid: Option<u32>) -> Result<Vec<u8>> {
+    match expected_uid {
+        Some(uid) => trusted_owned(path, false, uid)?,
+        None => {
+            let meta = path
+                .symlink_metadata()
+                .with_context(|| path.display().to_string())?;
+            ensure!(
+                meta.is_file() && meta.mode() & 0o022 == 0,
+                "untrusted public key file {}",
+                path.display()
+            );
+        }
+    }
+    let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+    ensure!(
+        bytes.len() == 32,
+        "invalid Ed25519 public key length in {}",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+pub fn load_legacy_pubkeys(dir: &Path, expected_uid: Option<u32>) -> Result<Vec<LegacyPubkey>> {
+    let legacy_dir = dir.join("legacy-pubkeys");
+    if !legacy_dir.try_exists()? {
+        return Ok(Vec::new());
+    }
+    if let Some(uid) = expected_uid {
+        trusted_owned(&legacy_dir, true, uid)?;
+    } else {
+        let meta = legacy_dir.symlink_metadata()?;
+        ensure!(
+            meta.is_dir() && meta.mode() & 0o022 == 0,
+            "untrusted legacy-pubkeys directory {}",
+            legacy_dir.display()
+        );
+    }
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(&legacy_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) == Some("pub") {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    let mut keys = Vec::with_capacity(paths.len());
+    for path in paths {
+        let bytes = load_pubkey_file(&path, expected_uid)?;
+        keys.push(LegacyPubkey { path, bytes });
+    }
+    Ok(keys)
+}
+
+fn write_noclobber(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    let dir = path.parent().context("missing parent")?;
+    let mut tmp = NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)
+        .with_context(|| format!("refusing to overwrite {}", path.display()))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+pub fn init_key(dir: &Path) -> Result<Value> {
+    let euid = rustix::process::geteuid().as_raw();
+    fs::create_dir_all(dir)?;
+    trusted_owned(dir, true, euid)?;
+    let private = dir.join("ci-signer.key");
+    let public = dir.join("ci-signer.pub");
+    ensure!(
+        !private.try_exists()? && !public.try_exists()?,
+        "signing key already exists in {}",
+        dir.display()
+    );
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| anyhow::anyhow!("failed generating Ed25519 keypair"))?;
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| anyhow::anyhow!("failed parsing generated Ed25519 keypair"))?;
+    let pub_bytes = pair.public_key().as_ref().to_vec();
+    write_noclobber(&private, pkcs8.as_ref(), 0o600)?;
+    if let Err(err) = write_noclobber(&public, &pub_bytes, 0o644) {
+        let _ = fs::remove_file(&private);
+        return Err(err);
+    }
+    load_key_for_uid(dir, euid)?;
+    Ok(json!({
+        "ok": true,
+        "etc_dir": dir,
+        "private_key": private,
+        "public_key": public,
+        "public_key_hex": hex::encode(&pub_bytes),
+    }))
 }
 
 impl Receipt {
@@ -182,6 +303,7 @@ impl Receipt {
         Ok(receipt)
     }
 
+    #[cfg(test)]
     pub fn verify(
         &self,
         public: &[u8],
@@ -189,6 +311,39 @@ impl Receipt {
         require_artifacts: bool,
     ) -> Result<()> {
         self.verify_preparation(public, expected, require_artifacts, None)
+    }
+
+    pub fn verify_with_keys(
+        &self,
+        active: Option<&[u8]>,
+        legacy: &[LegacyPubkey],
+        expected: &Identity,
+        require_artifacts: bool,
+        binding: Option<&str>,
+    ) -> Result<VerifiedWith> {
+        let mut last_err = None;
+        if let Some(public) = active {
+            match self.verify_preparation(public, expected, require_artifacts, binding) {
+                Ok(()) => return Ok(VerifiedWith::Active),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if self.payload.version == 1 && binding.is_none() {
+            for key in legacy {
+                match self.verify_preparation(&key.bytes, expected, require_artifacts, None) {
+                    Ok(()) => return Ok(VerifiedWith::Legacy(key.path.clone())),
+                    Err(err) => {
+                        if last_err.is_none() {
+                            last_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        match last_err {
+            Some(err) => Err(err),
+            None => bail!("no trusted public key available to verify receipt"),
+        }
     }
 
     pub(crate) fn verify_preparation(
@@ -243,7 +398,9 @@ impl Receipt {
                     .all(|v| lower_hex(v, 40))
                 && lower_hex(&p.policy_sha256, 64)
                 && p.git_ref.starts_with("refs/heads/")
-                && (p.scope != Scope::Landed || p.git_ref == MAIN),
+                && (p.scope != Scope::Landed
+                    || p.git_ref == MAIN
+                    || (p.version == 1 && p.git_ref == "refs/heads/master")),
             "malformed receipt"
         );
         ensure!(

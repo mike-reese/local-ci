@@ -95,10 +95,14 @@ pub fn mirror_path(data: &Path, repo: &str) -> PathBuf {
     data.join("mirrors").join(format!("{repo}.git"))
 }
 
+fn needs_uid_switch(owner: Option<u32>) -> Option<u32> {
+    owner.filter(|&uid| uid != rustix::process::geteuid().as_raw())
+}
+
 pub fn source_tip(repo: &Repo, reference: &str, owner: Option<u32>) -> Result<String> {
     use std::os::unix::process::CommandExt;
     let mut c = git_command(&repo.path);
-    if let Some(uid) = owner {
+    if let Some(uid) = needs_uid_switch(owner) {
         c.gid(uid).uid(uid);
     }
     let sha = checked(c.args(["rev-parse", "--verify", "--end-of-options", reference]))?;
@@ -117,7 +121,7 @@ fn fetch_refs(path: &Path, source: &Repo, owner: Option<u32>, refs: &[&str]) -> 
         "--no-tags",
         "--prune",
     ]);
-    if let Some(uid) = owner {
+    if let Some(uid) = needs_uid_switch(owner) {
         fetch.arg(format!("--upload-pack=/usr/bin/setpriv --reuid={uid} --regid={uid} --clear-groups /usr/bin/git-upload-pack"));
     }
     let url = format!(
@@ -418,7 +422,7 @@ pub fn verification_files(
     ensure!(lower_hex(sha, 40), "invalid policy revision");
     let command = || {
         let mut cmd = git_command(repo);
-        if let Some(uid) = owner {
+        if let Some(uid) = needs_uid_switch(owner) {
             cmd.gid(uid).uid(uid);
         }
         cmd

@@ -59,7 +59,10 @@ fn try_lock_dir(path: &Path) -> std::result::Result<Lease, TryLockError> {
 
 pub fn revoke(dir: &File) -> Result<()> {
     dir.set_permissions(fs::Permissions::from_mode(0o700))?;
-    rustix::fs::fchown(dir, Some(rustix::process::geteuid()), None)?;
+    let euid = rustix::process::geteuid();
+    if dir.metadata()?.uid() != euid.as_raw() {
+        rustix::fs::fchown(dir, Some(euid), None)?;
+    }
     Ok(())
 }
 
@@ -104,6 +107,15 @@ pub fn budget(repo: &Repo) -> u64 {
 }
 
 pub fn prune(root: &Path, limit: u64, dry_run: bool) -> Result<Report> {
+    prune_with_keep(root, limit, 0, dry_run)
+}
+
+pub fn prune_with_keep(
+    root: &Path,
+    limit: u64,
+    keep_newest: usize,
+    dry_run: bool,
+) -> Result<Report> {
     let mut report = Report {
         dry_run,
         ..Default::default()
@@ -153,8 +165,9 @@ pub fn prune(root: &Path, limit: u64, dry_run: bool) -> Result<Report> {
         }
     }
     candidates.sort_by_key(|c| c.0);
+    let evictable = candidates.len().saturating_sub(keep_newest);
     report.after = report.before;
-    for (_, path, bytes, _lease) in candidates {
+    for (_, path, bytes, _lease) in candidates.into_iter().take(evictable) {
         if report.after <= limit {
             break;
         }
@@ -165,6 +178,129 @@ pub fn prune(root: &Path, limit: u64, dry_run: bool) -> Result<Report> {
         report.after -= bytes;
     }
     Ok(report)
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct GlobalReport {
+    pub before: u64,
+    pub after: u64,
+    pub leased: usize,
+    pub removed: Vec<PathBuf>,
+    pub dry_run: bool,
+    pub max_total_bytes: Option<u64>,
+    pub keep_newest_per_repo: usize,
+    pub repos: std::collections::BTreeMap<String, Report>,
+}
+
+pub fn prune_all(
+    data: &Path,
+    registry: &crate::config::Registry,
+    max_total_bytes: Option<u64>,
+    keep_newest_per_repo: usize,
+    dry_run: bool,
+) -> Result<GlobalReport> {
+    let targets_root = data.join("cache/targets");
+    let mut repo_names: std::collections::BTreeSet<String> =
+        registry.repos.keys().cloned().collect();
+    if targets_root.try_exists()? {
+        for item in fs::read_dir(&targets_root)? {
+            let item = item?;
+            if item.file_type()?.is_dir() {
+                if let Some(name) = item.file_name().to_str() {
+                    if crate::config::slug(name).is_ok() {
+                        repo_names.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut global = GlobalReport {
+        dry_run,
+        max_total_bytes,
+        keep_newest_per_repo,
+        ..Default::default()
+    };
+
+    // Pass 1: apply per-repo budget (honoring keep_newest_per_repo and active leases).
+    for repo in &repo_names {
+        let limit = registry.repos.get(repo).map(budget).unwrap_or(u64::MAX);
+        let rep = prune_with_keep(&root(data, repo), limit, keep_newest_per_repo, dry_run)?;
+        global.before += rep.before;
+        global.after += rep.after;
+        global.leased += rep.leased;
+        global.removed.extend(rep.removed.iter().cloned());
+        global.repos.insert(repo.clone(), rep);
+    }
+
+    // Pass 2: if a global cap is set and we are still over it, evict oldest
+    // non-protected unleased entries across all repos.
+    if let Some(total_limit) = max_total_bytes {
+        if global.after > total_limit {
+            let mut global_candidates = Vec::new();
+            let mut locks = Vec::new();
+            for repo in &repo_names {
+                let repo_root = root(data, repo);
+                if !repo_root.try_exists()? {
+                    continue;
+                }
+                let index_lock = lock_dir(&repo_root)?;
+                let mut repo_candidates = Vec::new();
+                for item in fs::read_dir(&repo_root)? {
+                    let item = item?;
+                    let path = item.path();
+                    if global.removed.contains(&path) {
+                        continue;
+                    }
+                    ensure!(
+                        item.file_type()?.is_dir()
+                            && lower_hex(&item.file_name().to_string_lossy(), 64),
+                        "unrecognized cache entry {}",
+                        path.display()
+                    );
+                    let Ok(lease) = try_lock_dir(&path) else {
+                        continue;
+                    };
+                    let mut bytes = 0;
+                    for entry in WalkDir::new(&path)
+                        .same_file_system(true)
+                        .follow_links(false)
+                    {
+                        bytes += entry?.metadata()?.blocks() * 512;
+                    }
+                    repo_candidates.push((
+                        item.metadata()?.modified()?,
+                        repo.clone(),
+                        path,
+                        bytes,
+                        lease,
+                    ));
+                }
+                repo_candidates.sort_by_key(|c| c.0);
+                let evictable = repo_candidates.len().saturating_sub(keep_newest_per_repo);
+                global_candidates.extend(repo_candidates.into_iter().take(evictable));
+                locks.push(index_lock);
+            }
+            global_candidates.sort_by_key(|c| c.0);
+            for (_, repo, path, bytes, _lease) in global_candidates {
+                if global.after <= total_limit {
+                    break;
+                }
+                if !dry_run {
+                    fs::remove_dir_all(&path)?;
+                }
+                global.after = global.after.saturating_sub(bytes);
+                global.removed.push(path.clone());
+                if let Some(rep) = global.repos.get_mut(&repo) {
+                    rep.after = rep.after.saturating_sub(bytes);
+                    rep.removed.push(path);
+                }
+            }
+            drop(locks);
+        }
+    }
+
+    Ok(global)
 }
 
 pub fn measure(path: &Path) -> Result<u64> {

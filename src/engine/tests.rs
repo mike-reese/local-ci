@@ -110,6 +110,9 @@ fn sample_repo(name: &str, repo_path: PathBuf) -> Repo {
         env: BTreeMap::new(),
         artifacts: None,
         publish: None,
+        on_worktree_create: vec![],
+        on_landed: vec![],
+        on_deployed: vec![],
     };
     match name {
         "app" => {
@@ -4347,6 +4350,150 @@ fn gc_all_honors_max_total_bytes_keep_newest_per_repo_and_leases() -> Result<()>
     assert_eq!(reply["max_total_bytes"], 64_424_509_440u64);
     assert_eq!(reply["keep_newest_per_repo"], 1);
     assert_eq!(reply["leased"], 1);
+    Ok(())
+}
+
+#[test]
+fn ipc_streaming_subscribe_wait_and_adr07_zero_amplification_soak() -> Result<()> {
+    use std::io::BufRead;
+
+    let f = Fixture::new("demo")?;
+    // Record a landed commit + pass it so `Message::Status` succeeds cleanly.
+    let base = vcs::rev(&f.source, "main~1")?;
+    let head = vcs::rev(&f.source, "main")?;
+    f.engine
+        .record_landing(f.name.clone(), base, head, Publication::Bootstrap)?;
+    let job = f.engine.claim(&f.name)?.context("missing job")?;
+    f.engine.finish(&job, Ok(None))?;
+
+    // Spin up a concurrent AF_UNIX listener matching `ipc::daemon` (one thread per peer).
+    let push_sock = PathBuf::from(format!(
+        "/proc/self/fd/{}/push.sock",
+        f._socket_dir.as_raw_fd()
+    ));
+    let listener = UnixListener::bind(&push_sock)?;
+    let server_engine = f.engine.clone();
+    let _accept = std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let eng = server_engine.clone();
+            std::thread::spawn(move || {
+                let _ = ipc::serve(stream, owner(), &eng);
+            });
+        }
+    });
+    let push_client = Client::fixture(push_sock);
+
+    let ro = f.engine.store.open_readonly()?;
+    let (events_before, transitions_before, submissions_before) = ro.row_counts()?;
+    let baseline_seq = ro.max_event_seq()?;
+
+    // 1. Connect streaming subscriber over AF_UNIX and verify handshake + contract_sha256.
+    let (handshake, mut sub_reader) = push_client.subscribe(baseline_seq, false)?;
+    assert_eq!(handshake["kind"], "handshake");
+    assert_eq!(handshake["schema_version"], 1);
+    assert_eq!(
+        handshake["contract_sha256"].as_str(),
+        Some(crate::store::contract_sha256_v1().as_str())
+    );
+
+    // 2. Start a concurrent zero-polling `Wait` call blocked on the Condvar.
+    let wait_client = Client::fixture(PathBuf::from(format!(
+        "/proc/self/fd/{}/push.sock",
+        f._socket_dir.as_raw_fd()
+    )));
+    let wait_handle =
+        std::thread::spawn(move || wait_client.wait_events(baseline_seq, 10_000, false));
+
+    // 3. ADR-07 Zero-Amplification Soak: 100 `land status` + 100 `status` reads!
+    for _ in 0..100 {
+        let land_st = push_client.call(Message::LandStatus {
+            repo: Some(f.name.clone()),
+        })?;
+        assert_eq!(land_st["ok"], true);
+        let ci_st = push_client.call(Message::Status {
+            repo: f.name.clone(),
+        })?;
+        assert_eq!(ci_st["ok"], true);
+    }
+
+    // Verify ZERO DB rows/events were emitted by all 200 read calls!
+    let (events_after_reads, transitions_after_reads, submissions_after_reads) = ro.row_counts()?;
+    assert_eq!(
+        events_after_reads, events_before,
+        "reads must emit 0 events_outbox rows"
+    );
+    assert_eq!(
+        transitions_after_reads, transitions_before,
+        "reads must emit 0 sm_transitions rows"
+    );
+    assert_eq!(
+        submissions_after_reads, submissions_before,
+        "reads must emit 0 submissions rows"
+    );
+
+    // 4. Execute 1 submission wave (submit v1, then submit v2 auto-superseding v1).
+    vcs::git(&f.source, &["checkout", "topic"])?;
+    let sub1 = push_client.call(Message::LandSubmit(crate::land::LandSubmitArgs {
+        repo: f.source.to_string_lossy().into_owned(),
+        task: Some("task_soak".into()),
+        fixes_breaker: None,
+        repair_of: None,
+        intent_json: r#"{"wave":1}"#.into(),
+    }))?;
+    assert_eq!(sub1["ok"], true);
+
+    vcs::git(&f.source, &["checkout", "next"])?;
+    // Move topic branch to next so (task_id, branch) matches and triggers auto-supersede.
+    vcs::git(&f.source, &["checkout", "-B", "topic"])?;
+    let sub2 = push_client.call(Message::LandSubmit(crate::land::LandSubmitArgs {
+        repo: f.source.to_string_lossy().into_owned(),
+        task: Some("task_soak".into()),
+        fixes_breaker: None,
+        repair_of: None,
+        intent_json: r#"{"wave":1,"rev":2}"#.into(),
+    }))?;
+    assert_eq!(sub2["ok"], true);
+    assert_eq!(sub2["superseded_id"], sub1["submission"]["submission_id"]);
+
+    // 5. Verify exact 1:1 edge-to-event cardinality:
+    //    sub1 queued (1) + sub1 superseded (1) + sub2 queued (1) = 3 events & 3 transitions!
+    let (events_after_wave, transitions_after_wave, submissions_after_wave) = ro.row_counts()?;
+    assert_eq!(events_after_wave - events_before, 3);
+    assert_eq!(transitions_after_wave - transitions_before, 3);
+    assert_eq!(submissions_after_wave - submissions_before, 2);
+
+    // 6. Verify `Wait` woke immediately via Condvar without polling and returned real events.
+    let wait_reply = wait_handle.join().unwrap()?;
+    assert_eq!(wait_reply["kind"], "wait");
+    assert_eq!(wait_reply["timed_out"], false);
+    assert_eq!(
+        wait_reply["contract_sha256"].as_str(),
+        Some(crate::store::contract_sha256_v1().as_str())
+    );
+    assert!(!wait_reply["events"].as_array().unwrap().is_empty());
+
+    // 7. Verify streaming `Subscribe` received all 3 exact NDJSON frames in order!
+    let mut kinds = Vec::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        let n = sub_reader.read_line(&mut line)?;
+        assert!(n > 0, "unexpected EOF on subscribe stream");
+        let frame: Value = serde_json::from_str(&line)?;
+        assert_eq!(frame["kind"], "event");
+        kinds.push(frame["event_kind"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(
+        kinds,
+        vec![
+            "submission.queued",
+            "submission.superseded",
+            "submission.queued"
+        ]
+    );
+
+    // Drop reader & close event bus cleanly.
+    drop(sub_reader);
+    f.engine.events.close();
     Ok(())
 }
 mod preparation;

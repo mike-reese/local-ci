@@ -10,8 +10,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-SPEC="$HERE/LocalCi.tla"
-CFG="$HERE/LocalCi.cfg"
+SPECS=(
+    "LocalCi:$HERE/LocalCi.tla:$HERE/LocalCi.cfg"
+    "DeliveryPlanes:$HERE/DeliveryPlanes.tla:$HERE/DeliveryPlanes.cfg"
+)
 
 MAX_GENERATED=250000
 MAX_DISTINCT=60000
@@ -107,92 +109,106 @@ parse_budget() {
     done < "$cfg"
 }
 
-parse_budget "$CFG"
-
 run_everystate() {
-    local cfg=$1
+    local spec=$1 cfg=$2
     env -i EVERYSTATE_STEP_CACHE="$STEP_CACHE" \
-        "$EVERYSTATE_BIN" -workers "$WORKERS" -json -config "$cfg" "$SPEC"
+        "$EVERYSTATE_BIN" -workers "$WORKERS" -json -config "$cfg" "$spec"
 }
 
 started_at=$(date +%s)
-set +e
-ref_json="$(run_everystate "$CFG" 2>&1)"
-ref_rc=$?
-set -e
-if (( ref_rc != 0 )); then
-    echo "FAIL local_ci LocalCi (rc=$ref_rc): $ref_json" >&2
-    exit 1
-fi
-ref_status="$(jq -r '.status' <<<"$ref_json")"
-ref_gen="$(jq -r '.generated' <<<"$ref_json")"
-ref_dist="$(jq -r '.distinct' <<<"$ref_json")"
-
-if [[ "$ref_status" != "ok" ]]; then
-    echo "FAIL local_ci LocalCi: $ref_json" >&2
-    exit 1
-fi
-if (( ref_gen > MAX_GENERATED || ref_dist > MAX_DISTINCT )); then
-    echo "FAIL local_ci LocalCi: state-space budget exceeded: generated=$ref_gen (max $MAX_GENERATED), distinct=$ref_dist (max $MAX_DISTINCT). If an irreducible bound requires a higher ceiling, add '\\* formal-budget: generated=<N> distinct=<M> reason=<why>' to LocalCi.cfg." >&2
-    exit 1
-fi
-echo "pass local_ci LocalCi (generated=$ref_gen, distinct=$ref_dist)"
-
+passed_models=0
 caught=0
 failed=0
+total_gen=0
+total_dist=0
+tmp_dir=""
 if (( CHECK_BROKEN == 1 )); then
     tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/local-ci-formal.XXXXXXXX")"
     trap 'rm -rf -- "$tmp_dir"' EXIT
+fi
 
-    mapfile -t variants < <(grep -oE 'Broken[[:space:]]*=[[:space:]]*"V-[0-9]{2,}[a-z]"' "$SPEC" | sed -E 's/.*"([^"]+)"/\1/' | LC_ALL=C sort -u)
-    mapfile -t inverted_variants < <(grep -oE 'Broken[[:space:]]*#[[:space:]]*"V-[0-9]{2,}[a-z]"' "$SPEC" | sed -E 's/.*"([^"]+)"/\1/' | LC_ALL=C sort -u)
-    mapfile -t all_variants < <(printf '%s\n' "${variants[@]}" "${inverted_variants[@]}" | awk 'NF' | LC_ALL=C sort -u)
+for entry in "${SPECS[@]}"; do
+    IFS=':' read -r model_name spec_path cfg_path <<<"$entry"
+    MAX_GENERATED=250000
+    MAX_DISTINCT=60000
+    parse_budget "$cfg_path"
 
-    if (( ${#all_variants[@]} == 0 )); then
-        echo "FAIL local_ci LocalCi: no embedded Broken=\"V-NNx\" variants found in $SPEC" >&2
+    set +e
+    ref_json="$(run_everystate "$spec_path" "$cfg_path" 2>&1)"
+    ref_rc=$?
+    set -e
+    if (( ref_rc != 0 )); then
+        echo "FAIL local_ci ${model_name} (rc=$ref_rc): $ref_json" >&2
         exit 1
     fi
+    ref_status="$(jq -r '.status' <<<"$ref_json")"
+    ref_gen="$(jq -r '.generated' <<<"$ref_json")"
+    ref_dist="$(jq -r '.distinct' <<<"$ref_json")"
 
-    for vid in "${all_variants[@]}"; do
-        num="${vid#V-}"
-        num="${num%%[!0-9]*}"
-        expected_inv="$(awk -v prefix="V${num}_" '$1 ~ ("^" prefix) { print $1 }' "$CFG")"
-        inv_count="$(awk 'NF' <<<"$expected_inv" | wc -l)"
-        if (( inv_count != 1 )); then
-            echo "FAIL local_ci ${vid}: WRONG expected exactly one rule matching V${num}_* in $CFG (found $inv_count)" >&2
-            failed=$((failed + 1))
-            continue
-        fi
-        vcfg="$tmp_dir/${vid}.cfg"
-        awk -v vid="$vid" -v inv="$expected_inv" '
-            /^INVARIANTS/ { in_inv = 1; next }
-            in_inv && /^[[:space:]]+V[0-9]+_/ { next }
-            in_inv { in_inv = 0 }
-            { gsub(/Broken = "none"/, "Broken = \"" vid "\""); print }
-            END { print "INVARIANTS"; print "    " inv }
-        ' "$CFG" > "$vcfg"
+    if [[ "$ref_status" != "ok" ]]; then
+        echo "FAIL local_ci ${model_name}: $ref_json" >&2
+        exit 1
+    fi
+    if (( ref_gen > MAX_GENERATED || ref_dist > MAX_DISTINCT )); then
+        echo "FAIL local_ci ${model_name}: state-space budget exceeded: generated=$ref_gen (max $MAX_GENERATED), distinct=$ref_dist (max $MAX_DISTINCT)." >&2
+        exit 1
+    fi
+    echo "pass local_ci ${model_name} (generated=$ref_gen, distinct=$ref_dist)"
+    passed_models=$((passed_models + 1))
+    total_gen=$((total_gen + ref_gen))
+    total_dist=$((total_dist + ref_dist))
 
-        set +e
-        out="$(run_everystate "$vcfg" 2>&1)"
-        rc=$?
-        set -e
-        violated="$(jq -r '.name // ""' <<<"$out" 2>/dev/null || true)"
-        if (( rc == 0 )); then
-            echo "FAIL local_ci ${vid}: MISSED broken variant passed" >&2
-            failed=$((failed + 1))
-        elif (( rc == 12 )) && [[ "$violated" == "$expected_inv" ]]; then
-            echo "caught local_ci ${vid} (${expected_inv})"
-            caught=$((caught + 1))
-        else
-            echo "FAIL local_ci ${vid}: WRONG expected rc=12 invariant=${expected_inv}, got rc=${rc} name=${violated} output=${out}" >&2
-            failed=$((failed + 1))
+    if (( CHECK_BROKEN == 1 )); then
+        mapfile -t variants < <(grep -oE 'Broken[[:space:]]*=[[:space:]]*"V-[0-9]{2,}[a-z]"' "$spec_path" | sed -E 's/.*"([^"]+)"/\1/' | LC_ALL=C sort -u)
+        mapfile -t inverted_variants < <(grep -oE 'Broken[[:space:]]*#[[:space:]]*"V-[0-9]{2,}[a-z]"' "$spec_path" | sed -E 's/.*"([^"]+)"/\1/' | LC_ALL=C sort -u)
+        mapfile -t all_variants < <(printf '%s\n' "${variants[@]}" "${inverted_variants[@]}" | awk 'NF' | LC_ALL=C sort -u)
+
+        if (( ${#all_variants[@]} == 0 )); then
+            echo "FAIL local_ci ${model_name}: no embedded Broken=\"V-NNx\" variants found in $spec_path" >&2
+            exit 1
         fi
-    done
-fi
+
+        for vid in "${all_variants[@]}"; do
+            num="${vid#V-}"
+            num="${num%%[!0-9]*}"
+            expected_inv="$(awk -v prefix="V${num}_" '$1 ~ ("^" prefix) { print $1 }' "$cfg_path")"
+            inv_count="$(awk 'NF' <<<"$expected_inv" | wc -l)"
+            if (( inv_count != 1 )); then
+                echo "FAIL local_ci ${vid}: WRONG expected exactly one rule matching V${num}_* in $cfg_path (found $inv_count)" >&2
+                failed=$((failed + 1))
+                continue
+            fi
+            vcfg="$tmp_dir/${model_name}-${vid}.cfg"
+            awk -v vid="$vid" -v inv="$expected_inv" '
+                /^INVARIANTS/ { in_inv = 1; next }
+                in_inv && /^[[:space:]]+V[0-9]+_/ { next }
+                in_inv { in_inv = 0 }
+                { gsub(/Broken = "none"/, "Broken = \"" vid "\""); print }
+                END { print "INVARIANTS"; print "    " inv }
+            ' "$cfg_path" > "$vcfg"
+
+            set +e
+            out="$(run_everystate "$spec_path" "$vcfg" 2>&1)"
+            rc=$?
+            set -e
+            violated="$(jq -r '.name // ""' <<<"$out" 2>/dev/null || true)"
+            if (( rc == 0 )); then
+                echo "FAIL local_ci ${vid}: MISSED broken variant passed" >&2
+                failed=$((failed + 1))
+            elif (( rc == 12 )) && [[ "$violated" == "$expected_inv" ]]; then
+                echo "caught local_ci ${vid} (${expected_inv})"
+                caught=$((caught + 1))
+            else
+                echo "FAIL local_ci ${vid}: WRONG expected rc=12 invariant=${expected_inv}, got rc=${rc} name=${violated} output=${out}" >&2
+                failed=$((failed + 1))
+            fi
+        done
+    fi
+done
 
 if (( failed > 0 )); then
     elapsed=$(( $(date +%s) - started_at ))
-    echo "verify: local_ci: 1 pass, $caught caught, 0 expected-fail, $failed FAIL; ${elapsed}s" >&2
+    echo "verify: local_ci: $passed_models pass, $caught caught, 0 expected-fail, $failed FAIL; ${elapsed}s" >&2
     exit 1
 fi
 
@@ -236,4 +252,4 @@ if (( AUDIT_VERIFIERS == 1 )); then
 fi
 
 elapsed=$(( $(date +%s) - started_at ))
-echo "verify: local_ci: $((1 + rust_pass)) pass, $caught caught, 0 expected-fail, 0 FAIL; ${elapsed}s (generated=$ref_gen, distinct=$ref_dist)"
+echo "verify: local_ci: $((passed_models + rust_pass)) pass, $caught caught, 0 expected-fail, 0 FAIL; ${elapsed}s (generated=$total_gen, distinct=$total_dist)"

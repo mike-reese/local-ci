@@ -1,12 +1,12 @@
 use crate::config::{hash_file, RuntimeLayout, TrustMode, SOCKET};
 use crate::engine::{Attempt, Engine, Job, Prepare, Proof, Publication, Selector};
-use crate::{gc, vcs};
+use crate::{gc, land, store, vcs};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -14,6 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) const FRAME_BYTES: u64 = 1024 * 1024;
+
+fn default_wait_timeout_ms() -> u64 {
+    30_000
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -77,6 +81,41 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha: Option<String>,
     },
+    Subscribe {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default)]
+        include_ephemeral: bool,
+    },
+    Wait {
+        #[serde(default)]
+        since_seq: u64,
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default)]
+        include_ephemeral: bool,
+    },
+    LandSubmit(land::LandSubmitArgs),
+    LandCancel(land::LandCancelArgs),
+    LandStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+    },
+    LandPause {
+        repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    LandResume {
+        repo: String,
+    },
+    BreakerTrip(land::BreakerTripArgs),
+    BreakerList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default)]
+        active_only: bool,
+    },
 }
 
 fn authenticate(stream: &UnixStream, allowed: u32) -> Result<()> {
@@ -106,12 +145,52 @@ pub(crate) fn dispatch(
                 "landing publication requires root"
             )
         }
-        Message::Lookup { .. } | Message::Status { .. } => {
+        Message::Lookup { .. }
+        | Message::Status { .. }
+        | Message::Subscribe { .. }
+        | Message::Wait { .. }
+        | Message::LandStatus { .. }
+        | Message::BreakerList { .. } => {
             ensure!(uid == allowed || uid == 0, "unauthorized socket peer")
         }
         _ => ensure!(uid == allowed, "unauthorized socket operation"),
     }
     let value = match request {
+        Message::Subscribe { .. } => bail!("subscribe must be handled by streaming serve"),
+        Message::Wait {
+            since_seq,
+            timeout_ms,
+            include_ephemeral,
+        } => {
+            let ro = engine.store.open_readonly()?;
+            let mut events = ro.events_since(since_seq, include_ephemeral, 256)?;
+            if events.is_empty() && timeout_ms > 0 {
+                engine
+                    .events
+                    .wait_for_seq(since_seq, Some(Duration::from_millis(timeout_ms)));
+                events = ro.events_since(since_seq, include_ephemeral, 256)?;
+            }
+            let last_seq = events.last().map_or(since_seq, |e| e.seq);
+            let timed_out = events.is_empty();
+            json!({
+                "kind": "wait",
+                "schema_version": store::CONTRACT_SCHEMA_VERSION,
+                "contract_sha256": store::contract_sha256_v1(),
+                "since_seq": since_seq,
+                "last_seq": last_seq,
+                "timed_out": timed_out,
+                "events": events,
+            })
+        }
+        Message::LandSubmit(args) => engine.land_submit(&args)?,
+        Message::LandCancel(args) => engine.land_cancel(&args)?,
+        Message::LandStatus { repo } => engine.land_status(repo.as_deref())?,
+        Message::LandPause { repo, reason } => engine.land_pause(&repo, reason.as_deref())?,
+        Message::LandResume { repo } => engine.land_resume(&repo)?,
+        Message::BreakerTrip(args) => engine.breaker_trip(&args)?,
+        Message::BreakerList { repo, active_only } => {
+            engine.breaker_list(repo.as_deref(), active_only)?
+        }
         Message::Prepare(query) => engine.prepare(query)?,
         Message::PrepareStatus(query) => engine.prepare_status(query, false)?,
         Message::PrepareCancel(query) => engine.prepare_status(query, true)?,
@@ -191,6 +270,83 @@ pub(crate) fn dispatch(
     Ok((value, None))
 }
 
+fn peer_closed(stream: &UnixStream) -> bool {
+    let mut byte = [0u8; 1];
+    let n = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            byte.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n == 0 {
+        return true;
+    }
+    if n < 0 {
+        let err = io::Error::last_os_error();
+        return !matches!(
+            err.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        );
+    }
+    false
+}
+
+fn serve_subscribe(
+    mut stream: UnixStream,
+    engine: &Engine,
+    since_seq: u64,
+    include_ephemeral: bool,
+) -> Result<()> {
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let ro = engine.store.open_readonly()?;
+    let current_seq = ro.max_event_seq()?;
+    let handshake = json!({
+        "kind": "handshake",
+        "schema_version": store::CONTRACT_SCHEMA_VERSION,
+        "contract_sha256": store::contract_sha256_v1(),
+        "since_seq": since_seq,
+        "current_seq": current_seq,
+    });
+    if writeln!(stream, "{handshake}").is_err() || stream.flush().is_err() {
+        return Ok(());
+    }
+    let mut cursor = since_seq;
+    loop {
+        // Read events from StoreReadOnly without holding any Engine or EventBus mutex.
+        let batch = ro.events_since(cursor, include_ephemeral, 256)?;
+        if !batch.is_empty() {
+            for ev in batch {
+                let frame = json!({
+                    "kind": "event",
+                    "seq": ev.seq,
+                    "repo": ev.repo,
+                    "event_kind": ev.event_kind,
+                    "occurred_ms": ev.occurred_ms,
+                    "ephemeral": ev.ephemeral,
+                    "payload": ev.payload,
+                });
+                if writeln!(stream, "{frame}").is_err() || stream.flush().is_err() {
+                    return Ok(());
+                }
+                cursor = ev.seq;
+            }
+            continue;
+        }
+        if engine.events.is_closed() || peer_closed(&stream) {
+            return Ok(());
+        }
+        let observed = engine
+            .events
+            .wait_for_seq(cursor, Some(Duration::from_millis(500)));
+        if observed <= cursor && (engine.events.is_closed() || peer_closed(&stream)) {
+            return Ok(());
+        }
+    }
+}
+
 pub fn serve(mut stream: UnixStream, allowed: u32, engine: &Engine) -> Result<()> {
     let uid = rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw();
     ensure!(uid == allowed || uid == 0, "unauthorized socket peer");
@@ -198,6 +354,13 @@ pub fn serve(mut stream: UnixStream, allowed: u32, engine: &Engine) -> Result<()
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     let request = line(BufReader::new(&stream))?;
     let message = serde_json::from_slice::<Message>(&request);
+    if let Ok(Message::Subscribe {
+        since_seq,
+        include_ephemeral,
+    }) = message
+    {
+        return serve_subscribe(stream, engine, since_seq, include_ephemeral);
+    }
     let reply = message
         .map_err(anyhow::Error::from)
         .and_then(|msg| dispatch(engine, uid, allowed, msg));
@@ -341,6 +504,63 @@ impl Client {
 
     pub fn call(&self, msg: Message) -> Result<Value> {
         Ok(self.send(&msg)?.0)
+    }
+
+    pub fn is_reachable(&self) -> bool {
+        self.socket.exists()
+    }
+
+    pub fn wait_events(
+        &self,
+        since_seq: u64,
+        timeout_ms: u64,
+        include_ephemeral: bool,
+    ) -> Result<Value> {
+        let mut stream =
+            UnixStream::connect(&self.socket).context("local CI daemon unavailable")?;
+        authenticate(&stream, self.uid)?;
+        stream.set_read_timeout(Some(
+            Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(30)),
+        ))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let msg = Message::Wait {
+            since_seq,
+            timeout_ms,
+            include_ephemeral,
+        };
+        serde_json::to_writer(&stream, &msg)?;
+        stream.write_all(b"\n")?;
+        let mut reader = BufReader::new(stream);
+        let value: Value = serde_json::from_slice(&line(&mut reader)?)?;
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            bail!("{error}");
+        }
+        Ok(value)
+    }
+
+    pub fn subscribe(
+        &self,
+        since_seq: u64,
+        include_ephemeral: bool,
+    ) -> Result<(Value, BufReader<UnixStream>)> {
+        let mut stream =
+            UnixStream::connect(&self.socket).context("local CI daemon unavailable")?;
+        authenticate(&stream, self.uid)?;
+        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        let msg = Message::Subscribe {
+            since_seq,
+            include_ephemeral,
+        };
+        serde_json::to_writer(&stream, &msg)?;
+        stream.write_all(b"\n")?;
+        stream.flush()?;
+        let mut reader = BufReader::new(stream);
+        let handshake: Value = serde_json::from_slice(&line(&mut reader)?)?;
+        if let Some(error) = handshake.get("error").and_then(Value::as_str) {
+            bail!("{error}");
+        }
+        Ok((handshake, reader))
     }
 
     pub fn lookup(&self, query: &Selector) -> Result<Option<Proof>> {

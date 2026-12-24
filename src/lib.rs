@@ -1,18 +1,21 @@
-mod config;
+pub mod config;
 mod deploy;
 mod direct;
 mod engine;
 mod gc;
 mod hooks;
 mod ipc;
+pub mod land;
 mod lifecycle;
 mod merge_tree;
 mod observe;
 mod push;
 mod receipt;
 mod runner;
+pub mod store;
 mod vcs;
 mod verdict;
+pub mod wt;
 
 use anyhow::{ensure, Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -150,6 +153,43 @@ enum Action {
     Doctor(Doctor),
     EnsureRunner(Doctor),
     RegisterRepo(Register),
+    /// Plane 1 conveyor-belt landing queue and ReleaseBreaker controls
+    Land(land::Land),
+    /// Manage isolated worktrees and paired NVMe build-target leases
+    Wt(wt::Wt),
+    /// Export canonical SQL view and state-machine contract artifacts
+    Contract(ContractCmd),
+    /// Stream NDJSON outbox events over AF_UNIX push bus (zero polling)
+    Subscribe {
+        #[arg(long, default_value_t = 0)]
+        since_seq: u64,
+        #[arg(long)]
+        include_ephemeral: bool,
+    },
+    /// Wait for the next outbox event batch over AF_UNIX push bus
+    WaitEvents {
+        #[arg(long, default_value_t = 0)]
+        since_seq: u64,
+        #[arg(long, default_value_t = 30_000)]
+        timeout_ms: u64,
+        #[arg(long)]
+        include_ephemeral: bool,
+    },
+}
+
+#[derive(Args)]
+struct ContractCmd {
+    #[command(subcommand)]
+    action: ContractAction,
+}
+
+#[derive(Subcommand)]
+enum ContractAction {
+    /// Export local-ci-views.v1.sql and local-ci-machines.v1.json
+    Export {
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -365,6 +405,9 @@ fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value>
         env: BTreeMap::new(),
         artifacts: None,
         publish: None,
+        on_worktree_create: vec![],
+        on_landed: vec![],
+        on_deployed: vec![],
     };
     if let Some(existing) = cfg.repos.get(&name) {
         ensure!(
@@ -444,6 +487,38 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
             return Ok((Value::Null, true));
         }
         Action::MergeTree(opts) => return opts.run(),
+        Action::Contract(cmd) => match cmd.action {
+            ContractAction::Export { out_dir } => {
+                let exported = store::export_contract(&out_dir)?;
+                return Ok((serde_json::to_value(exported)?, true));
+            }
+        },
+        Action::Subscribe {
+            since_seq,
+            include_ephemeral,
+        } => {
+            use std::io::BufRead;
+            let (handshake, mut reader) = client.subscribe(since_seq, include_ephemeral)?;
+            println!("{handshake}");
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                let n = reader.read_line(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                print!("{buf}");
+            }
+            return Ok((Value::Null, true));
+        }
+        Action::WaitEvents {
+            since_seq,
+            timeout_ms,
+            include_ephemeral,
+        } => {
+            let reply = client.wait_events(since_seq, timeout_ms, include_ephemeral)?;
+            return Ok((reply, true));
+        }
         _ => {}
     }
     let config = match cli.config {
@@ -494,7 +569,129 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
         | Action::HookPostTool
         | Action::HookStop { .. }
         | Action::RegisterRepo(_)
-        | Action::MergeTree(_) => unreachable!(),
+        | Action::MergeTree(_)
+        | Action::Contract(_)
+        | Action::Subscribe { .. }
+        | Action::WaitEvents { .. } => unreachable!(),
+        Action::Land(cmd) => {
+            let data_dir = RuntimeLayout::resolve()?.data;
+            let db_file = store::db_path(&data_dir);
+            match cmd.action {
+                land::LandAction::Submit(args) => {
+                    if client.is_reachable() {
+                        client.call(Message::LandSubmit(args))?
+                    } else {
+                        let st = store::Store::open(&db_file)?;
+                        land::submit(&st, None, &cfg, &args)?
+                    }
+                }
+                land::LandAction::Cancel(args) => {
+                    if client.is_reachable() {
+                        client.call(Message::LandCancel(args))?
+                    } else {
+                        let st = store::Store::open(&db_file)?;
+                        land::cancel(&st, None, &args)?
+                    }
+                }
+                land::LandAction::Status(args) => {
+                    let repo_name = match &args.repo {
+                        Some(raw) => Some(cfg.resolve(raw)?.0.to_owned()),
+                        None => None,
+                    };
+                    if client.is_reachable() {
+                        client.call(Message::LandStatus { repo: repo_name })?
+                    } else {
+                        let ro = store::StoreReadOnly::open_if_exists(&db_file)?;
+                        land::status_ro(ro.as_ref(), repo_name.as_deref())?
+                    }
+                }
+                land::LandAction::Pause(args) => {
+                    let repo_name = cfg.resolve(&args.repo)?.0.to_owned();
+                    if client.is_reachable() {
+                        client.call(Message::LandPause {
+                            repo: repo_name,
+                            reason: args.reason,
+                        })?
+                    } else {
+                        let st = store::Store::open(&db_file)?;
+                        land::pause(&st, None, &repo_name, args.reason.as_deref())?
+                    }
+                }
+                land::LandAction::Resume(args) => {
+                    let repo_name = cfg.resolve(&args.repo)?.0.to_owned();
+                    if client.is_reachable() {
+                        client.call(Message::LandResume { repo: repo_name })?
+                    } else {
+                        let st = store::Store::open(&db_file)?;
+                        land::resume(&st, None, &repo_name)?
+                    }
+                }
+                land::LandAction::Breaker(bcmd) => match bcmd.action {
+                    land::BreakerAction::Trip(args) => {
+                        let repo_name = cfg.resolve(&args.repo)?.0.to_owned();
+                        if client.is_reachable() {
+                            client.call(Message::BreakerTrip(args))?
+                        } else {
+                            let st = store::Store::open(&db_file)?;
+                            land::trip_breaker(
+                                &st,
+                                None,
+                                &repo_name,
+                                &args.culprit_sha,
+                                &args.footprint,
+                                &args.reason,
+                            )?
+                        }
+                    }
+                    land::BreakerAction::List(args) => {
+                        let repo_name = match &args.repo {
+                            Some(raw) => Some(cfg.resolve(raw)?.0.to_owned()),
+                            None => None,
+                        };
+                        let active_only = !args.all;
+                        if client.is_reachable() {
+                            client.call(Message::BreakerList {
+                                repo: repo_name,
+                                active_only,
+                            })?
+                        } else {
+                            let ro = store::StoreReadOnly::open_if_exists(&db_file)?;
+                            land::list_breakers_ro(ro.as_ref(), repo_name.as_deref(), active_only)?
+                        }
+                    }
+                },
+                land::LandAction::PruneRing => {
+                    let st = store::Store::open(&db_file)?;
+                    serde_json::to_value(st.prune_ring_30d(config::now_ms())?)?
+                }
+            }
+        }
+        Action::Wt(cmd) => {
+            let data_dir = RuntimeLayout::resolve()?.data;
+            let db_file = store::db_path(&data_dir);
+            match cmd.action {
+                wt::WtAction::New(args) => {
+                    let st = store::Store::open(&db_file)?;
+                    wt::create(&st, None, &cfg, &args)?
+                }
+                wt::WtAction::List(args) => {
+                    let repo_name = match &args.repo {
+                        Some(raw) => Some(cfg.resolve(raw)?.0.to_owned()),
+                        None => None,
+                    };
+                    let ro = store::StoreReadOnly::open_if_exists(&db_file)?;
+                    wt::list_ro(ro.as_ref(), repo_name.as_deref())?
+                }
+                wt::WtAction::Rm(args) => {
+                    let st = store::Store::open(&db_file)?;
+                    wt::remove(&st, None, &cfg, &args)?
+                }
+                wt::WtAction::Gc(args) => {
+                    let st = store::Store::open(&db_file)?;
+                    wt::gc(&st, None, &cfg, &args)?
+                }
+            }
+        }
         Action::Prepare {
             mut request,
             no_wait,

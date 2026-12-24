@@ -271,6 +271,12 @@ pub struct Repo {
     pub artifacts: Option<ArtifactSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<PublishConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_worktree_create: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_landed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_deployed: Vec<String>,
 }
 
 impl Repo {
@@ -498,6 +504,19 @@ impl Registry {
                     safe_rel_path(file)?;
                 }
             }
+            for (hook_name, argv) in [
+                ("on_worktree_create", &repo.on_worktree_create),
+                ("on_landed", &repo.on_landed),
+                ("on_deployed", &repo.on_deployed),
+            ] {
+                if !argv.is_empty() {
+                    ensure!(
+                        argv.first().is_some_and(|s| !s.is_empty())
+                            && argv.iter().all(|a| !a.contains('\0')),
+                        "invalid {hook_name} hook for {name}"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -633,4 +652,38 @@ pub fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+pub fn run_declarative_hook(
+    hook_name: &str,
+    argv: &[String],
+    cwd: &Path,
+    env: &[(&str, String)],
+) -> Result<()> {
+    let Some((program, args)) = argv.split_first() else {
+        return Ok(());
+    };
+    ensure!(!program.is_empty(), "empty {hook_name} command");
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .output()
+        .with_context(|| format!("running {hook_name} hook {program}"))?;
+    ensure!(
+        out.status.success(),
+        "{hook_name} hook {program} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
 }

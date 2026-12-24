@@ -350,6 +350,8 @@ pub struct Engine {
     admission: std::collections::BTreeMap<String, Mutex<()>>,
     ledger: Mutex<Ledger>,
     ready: Condvar,
+    pub store: Arc<crate::store::Store>,
+    pub events: Arc<crate::store::EventBus>,
 }
 
 struct Installation {
@@ -558,6 +560,8 @@ impl Engine {
         binary: String,
     ) -> Result<Self> {
         let ledger = Ledger::read(data)?;
+        let store = Arc::new(crate::store::Store::open(&crate::store::db_path(data))?);
+        let events = Arc::new(crate::store::EventBus::new(store.max_event_seq()?));
         let admission = registry
             .repos
             .keys()
@@ -577,6 +581,8 @@ impl Engine {
             ledger: Mutex::new(ledger),
             admission,
             ready: Condvar::new(),
+            store,
+            events,
         };
         engine.reconcile()?;
         if engine.owner.is_some() {
@@ -1133,6 +1139,19 @@ impl Engine {
             ledger.landings.push(entry.clone());
             Ok(entry)
         })?;
+        if let Ok(seq) = self.store.emit_event(
+            &landing.repo,
+            "landing.recorded",
+            &json!({
+                "repo": landing.repo,
+                "before": landing.before,
+                "after": landing.after,
+                "job_id": landing.job_id,
+            }),
+            false,
+        ) {
+            self.events.publish(seq);
+        }
         self.ready.notify_all();
         Ok(landing)
     }
@@ -1529,21 +1548,99 @@ impl Engine {
                     gate: report,
                 },
             )?;
+            let proof_bytes = serde_json::to_vec(&proof)?;
             let path = self.path(job);
             if verdict == Verdict::Failed {
                 publish_evidence(&path.with_extension("reason"), record.reason.as_bytes())?;
             }
-            publish_evidence(&path, &serde_json::to_vec(&proof)?)?;
+            publish_evidence(&path, &proof_bytes)?;
             record.state = if verdict == Verdict::Passed {
                 State::Passed
             } else {
                 State::Failed
             };
+            let receipt_sha256 = digest(&proof_bytes);
+            let mode_str = match r.scope {
+                Scope::Landed => "landed",
+                Scope::Review => "review",
+            };
+            let verdict_str = match verdict {
+                Verdict::Passed => "passed",
+                Verdict::Failed => "failed",
+            };
+            let now_ms = crate::config::now_ms();
+            if let Ok(seq) = self.store.index_receipt(&crate::store::ReceiptIndexInput {
+                receipt_sha256,
+                diff_id: None,
+                repo: r.repo.clone(),
+                git_sha: r.sha.clone(),
+                tree_sha: r.tree.clone(),
+                prior_sha: r.prior_sha.clone(),
+                job_id: job.job_id,
+                run_id: job.identity.run_id,
+                attempt: job.identity.attempt,
+                mode: mode_str.to_owned(),
+                verdict: verdict_str.to_owned(),
+                runner_binary_sha256: self.binary.clone(),
+                verification_policy_sha256: r.policy_sha256.clone(),
+                author_provenance_json: None,
+                integrator_provenance_json: None,
+                provenance_status: Some("verified".to_owned()),
+                issued_ms: now_ms,
+                verified_ms: Some(now_ms),
+                verdict_blob_sha256: None,
+                plane1_stage_summary_json: "{}".to_owned(),
+                work_units_json: "[]".to_owned(),
+            }) {
+                self.events.publish(seq);
+            }
             Ok(())
         })
     }
 
+    pub fn land_status(&self, repo: Option<&str>) -> Result<Value> {
+        let ro = self.store.open_readonly()?;
+        crate::land::status_ro(Some(&ro), repo)
+    }
+
+    pub fn land_submit(&self, args: &crate::land::LandSubmitArgs) -> Result<Value> {
+        crate::land::submit(&self.store, Some(&self.events), &self.registry, args)
+    }
+
+    pub fn land_cancel(&self, args: &crate::land::LandCancelArgs) -> Result<Value> {
+        crate::land::cancel(&self.store, Some(&self.events), args)
+    }
+
+    pub fn land_pause(&self, repo: &str, reason: Option<&str>) -> Result<Value> {
+        let (name, _) = self.registry.resolve(repo)?;
+        crate::land::pause(&self.store, Some(&self.events), name, reason)
+    }
+
+    pub fn land_resume(&self, repo: &str) -> Result<Value> {
+        let (name, _) = self.registry.resolve(repo)?;
+        crate::land::resume(&self.store, Some(&self.events), name)
+    }
+
+    pub fn breaker_trip(&self, args: &crate::land::BreakerTripArgs) -> Result<Value> {
+        let (name, _) = self.registry.resolve(&args.repo)?;
+        crate::land::trip_breaker(
+            &self.store,
+            Some(&self.events),
+            name,
+            &args.culprit_sha,
+            &args.footprint,
+            &args.reason,
+        )
+    }
+
+    pub fn breaker_list(&self, repo: Option<&str>, active_only: bool) -> Result<Value> {
+        let ro = self.store.open_readonly()?;
+        crate::land::list_breakers_ro(Some(&ro), repo, active_only)
+    }
+
     fn run_job(&self, job: &Job, launch: impl FnOnce(u64) -> Result<()>) -> Result<()> {
+        let started_ms = crate::config::now_ms();
+        let started = std::time::Instant::now();
         let mut report = None;
         let result = self.build(job, |id| {
             let status = launch(id);
@@ -1560,6 +1657,30 @@ impl Engine {
                 outcome.into_result()?;
             }
             status
+        });
+        let ended_ms = crate::config::now_ms();
+        let wall_ms = started.elapsed().as_millis() as u64;
+        let _ = self.store.insert_stage_span(&crate::store::StageSpanInput {
+            span_id: format!("job-{}-verify", job.job_id),
+            job_id: Some(job.job_id),
+            repo: job.identity.revision.repo.clone(),
+            diff_id: None,
+            wave_id: None,
+            release_id: None,
+            plane: crate::store::MACHINE_PLANE1.to_owned(),
+            stage: crate::store::Plane1State::Verifying.as_str().to_owned(),
+            unit: format!("job:{}", job.job_id),
+            started_ms,
+            ended_ms: Some(ended_ms),
+            wall_ms,
+            cpu_user_ms: None,
+            cpu_sys_ms: None,
+            peak_rss_bytes: None,
+            io_bytes: None,
+            cache_hits: None,
+            cache_misses: None,
+            work_units_json: "[]".to_owned(),
+            replay_token: Some(job.identity.revision.sha.clone()),
         });
         runner::cleanup(&self.data, job.job_id)?;
         let finished = self.finish_verified(job, result, report);
@@ -1619,6 +1740,12 @@ impl Engine {
             "network_fetch": cfg.network_fetch.is_some(),
             "workflow": cfg.workflow
         }))
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.events.close();
     }
 }
 

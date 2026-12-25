@@ -93,6 +93,16 @@ pub fn acquire(path: &Path) -> Result<Lease> {
     Ok(lease)
 }
 
+pub fn acquire_blocking(path: &Path) -> Result<Lease> {
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let _index = lock_dir(parent)?;
+    fs::create_dir_all(path)?;
+    let lease = lock_dir(path)?;
+    lease.set_modified(std::time::SystemTime::now())?;
+    Ok(lease)
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Report {
     pub before: u64,
@@ -320,4 +330,43 @@ pub fn measure(path: &Path) -> Result<u64> {
         "target changed during measurement"
     );
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn acquire_blocking_waits_for_active_lease_release() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("repo").join("a".repeat(64));
+
+        let lease1 = acquire(&target)?;
+        assert!(
+            acquire(&target).is_err(),
+            "non-blocking acquire must fail while another lease holds the target"
+        );
+
+        let (tx, rx) = mpsc::channel();
+        let target_clone = target.clone();
+        let waiter = std::thread::spawn(move || -> Result<()> {
+            let lease2 = acquire_blocking(&target_clone)?;
+            tx.send(()).ok();
+            drop(lease2);
+            Ok(())
+        });
+
+        assert!(
+            rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "acquire_blocking should stay blocked while lease1 is held"
+        );
+
+        drop(lease1);
+        rx.recv_timeout(Duration::from_secs(5))
+            .context("acquire_blocking did not wake after lease1 dropped")?;
+        waiter.join().expect("waiter thread panicked")?;
+        Ok(())
+    }
 }

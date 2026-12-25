@@ -1724,41 +1724,50 @@ impl Engine {
             return Err(err);
         }
 
-        let target = gc::target(&self.data, &src, &job.identity.revision)?;
-        let lease = gc::acquire(&target)?;
-
-        let mut verify_identity = job.identity.clone();
-        verify_identity.revision.prior_sha = base_main.to_owned();
-        let steps = runner::steps(repo_cfg, &verify_identity);
-        ensure!(!steps.is_empty(), "missing check steps for {repo_name}");
-        let plan = verdict::Plan::for_job(repo_cfg, &job.identity)?;
-        let mut req_env = repo_cfg.env.clone();
-        req_env.insert("LOCAL_CI_PLANE".to_owned(), "1".to_owned());
-        let req = runner::Request {
-            job_id: job.job_id,
-            preparing: true,
-            identity: job.identity.clone(),
-            target: target.clone(),
-            steps,
-            prior: prior_seal.clone(),
-            pnpm: repo_cfg.pnpm,
-            incremental: repo_cfg.incremental,
-            network_fetch: repo_cfg.network_fetch.clone(),
-            verification: plan,
-            env: req_env,
-            artifacts: repo_cfg.artifacts.clone(),
+        let (target, lease) = match gc::target(&self.data, &src, &job.identity.revision)
+            .and_then(|target| gc::acquire_blocking(&target).map(|lease| (target, lease)))
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = runner::cleanup(&self.data, job.job_id);
+                let _ = self.mark_wave_prep_failed(&job, &format!("{err:#}"));
+                return Err(err);
+            }
         };
 
-        let layout = RuntimeLayout {
-            mode: self.trust_mode,
-            data: self.data.clone(),
-            etc: self.etc.clone(),
-            socket: PathBuf::from(crate::config::SOCKET),
-            bin: self.bin.clone(),
-        };
+        let exec_res = (|| -> Result<Option<verdict::Envelope>> {
+            let mut verify_identity = job.identity.clone();
+            verify_identity.revision.prior_sha = base_main.to_owned();
+            let steps = runner::steps(repo_cfg, &verify_identity);
+            ensure!(!steps.is_empty(), "missing check steps for {repo_name}");
+            let plan = verdict::Plan::for_job(repo_cfg, &job.identity)?;
+            let mut req_env = repo_cfg.env.clone();
+            req_env.insert("LOCAL_CI_PLANE".to_owned(), "1".to_owned());
+            let req = runner::Request {
+                job_id: job.job_id,
+                preparing: true,
+                identity: job.identity.clone(),
+                target: target.clone(),
+                steps,
+                prior: prior_seal.clone(),
+                pnpm: repo_cfg.pnpm,
+                incremental: repo_cfg.incremental,
+                network_fetch: repo_cfg.network_fetch.clone(),
+                verification: plan,
+                env: req_env,
+                artifacts: repo_cfg.artifacts.clone(),
+            };
 
-        let exec_res =
-            runner::execute_wave_sandboxed(&layout, &job_dir, &req, self.owner.is_some());
+            let layout = RuntimeLayout {
+                mode: self.trust_mode,
+                data: self.data.clone(),
+                etc: self.etc.clone(),
+                socket: PathBuf::from(crate::config::SOCKET),
+                bin: self.bin.clone(),
+            };
+
+            runner::execute_wave_sandboxed(&layout, &job_dir, &req, self.owner.is_some())
+        })();
         let seal_res = exec_res.and_then(|report| {
             let artifacts = if let Some(spec) = &repo_cfg.artifacts {
                 Some(runner::seal(

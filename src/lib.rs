@@ -546,6 +546,21 @@ fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value>
     }))
 }
 
+fn resolve_cli_repo(raw: &str) -> String {
+    let path = Path::new(raw);
+    if path.exists() {
+        if let Ok(canon) = path.canonicalize() {
+            return canon.to_string_lossy().into_owned();
+        }
+        if !path.is_absolute() {
+            if let Ok(cwd) = std::env::current_dir() {
+                return cwd.join(path).to_string_lossy().into_owned();
+            }
+        }
+    }
+    raw.to_owned()
+}
+
 fn preparation_reply(value: Value) -> Result<(Value, bool)> {
     let ok = value["ok"]
         .as_bool()
@@ -716,10 +731,12 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
         }
         Action::BreakGlass(cmd) => match cmd.action {
             break_glass::BreakGlassAction::Desktop(mut args) => {
+                args.repo = resolve_cli_repo(&args.repo);
                 args.repo = cfg.resolve(&args.repo)?.0.to_owned();
                 client.call(Message::BreakGlassDesktop(args))?
             }
             break_glass::BreakGlassAction::Challenge(mut args) => {
+                args.repo = resolve_cli_repo(&args.repo);
                 args.repo = cfg.resolve(&args.repo)?.0.to_owned();
                 client.call(Message::BreakGlassChallenge(args))?
             }
@@ -731,8 +748,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                 })?
             }
             break_glass::BreakGlassAction::List(mut args) => {
-                if let Some(raw) = &args.repo {
-                    args.repo = Some(cfg.resolve(raw)?.0.to_owned());
+                if let Some(raw) = args.repo.as_deref().map(resolve_cli_repo) {
+                    args.repo = Some(cfg.resolve(&raw)?.0.to_owned());
                 }
                 if client.is_reachable() {
                     client.call(Message::BreakGlassList(args))?
@@ -753,7 +770,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
             let data_dir = RuntimeLayout::resolve()?.data;
             let db_file = store::db_path(&data_dir);
             match cmd.action {
-                land::LandAction::Submit(args) => {
+                land::LandAction::Submit(mut args) => {
+                    args.repo = resolve_cli_repo(&args.repo);
                     if client.is_reachable() {
                         client.call(Message::LandSubmit(args))?
                     } else {
@@ -770,8 +788,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                     }
                 }
                 land::LandAction::Status(args) => {
-                    let repo_name = match &args.repo {
-                        Some(raw) => Some(cfg.resolve(raw)?.0.to_owned()),
+                    let repo_name = match args.repo.as_deref().map(resolve_cli_repo) {
+                        Some(raw) => Some(cfg.resolve(&raw)?.0.to_owned()),
                         None => None,
                     };
                     if client.is_reachable() {
@@ -781,7 +799,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                         land::status_ro(ro.as_ref(), repo_name.as_deref())?
                     }
                 }
-                land::LandAction::Pause(args) => {
+                land::LandAction::Pause(mut args) => {
+                    args.repo = resolve_cli_repo(&args.repo);
                     let repo_name = cfg.resolve(&args.repo)?.0.to_owned();
                     if client.is_reachable() {
                         client.call(Message::LandPause {
@@ -793,7 +812,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                         land::pause(&st, None, &repo_name, args.reason.as_deref())?
                     }
                 }
-                land::LandAction::Resume(args) => {
+                land::LandAction::Resume(mut args) => {
+                    args.repo = resolve_cli_repo(&args.repo);
                     let repo_name = cfg.resolve(&args.repo)?.0.to_owned();
                     if client.is_reachable() {
                         client.call(Message::LandResume { repo: repo_name })?
@@ -803,8 +823,10 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                     }
                 }
                 land::LandAction::Breaker(bcmd) => match bcmd.action {
-                    land::BreakerAction::Trip(args) => {
+                    land::BreakerAction::Trip(mut args) => {
+                        args.repo = resolve_cli_repo(&args.repo);
                         let repo_name = cfg.resolve(&args.repo)?.0.to_owned();
+                        args.repo = repo_name.clone();
                         if client.is_reachable() {
                             client.call(Message::BreakerTrip(args))?
                         } else {
@@ -820,8 +842,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                         }
                     }
                     land::BreakerAction::List(args) => {
-                        let repo_name = match &args.repo {
-                            Some(raw) => Some(cfg.resolve(raw)?.0.to_owned()),
+                        let repo_name = match args.repo.as_deref().map(resolve_cli_repo) {
+                            Some(raw) => Some(cfg.resolve(&raw)?.0.to_owned()),
                             None => None,
                         };
                         let active_only = !args.all;
@@ -847,8 +869,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
             let db_file = store::db_path(&data_dir);
             match cmd.action {
                 land::ReleaseAction::Status(mut args) => {
-                    if let Some(raw) = &args.repo {
-                        args.repo = Some(cfg.resolve(raw)?.0.to_owned());
+                    if let Some(raw) = args.repo.as_deref().map(resolve_cli_repo) {
+                        args.repo = Some(cfg.resolve(&raw)?.0.to_owned());
                     }
                     if client.is_reachable() {
                         client.call(Message::ReleaseStatus(args))?
@@ -862,8 +884,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                     }
                 }
                 land::ReleaseAction::Cancel(mut args) => {
-                    if let Some(raw) = &args.repo {
-                        args.repo = Some(cfg.resolve(raw)?.0.to_owned());
+                    if let Some(raw) = args.repo.as_deref().map(resolve_cli_repo) {
+                        args.repo = Some(cfg.resolve(&raw)?.0.to_owned());
                     }
                     if client.is_reachable() {
                         client.call(Message::ReleaseCancel(args))?
@@ -873,8 +895,8 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                     }
                 }
                 land::ReleaseAction::Rollback(mut args) => {
-                    if let Some(raw) = &args.repo {
-                        args.repo = Some(cfg.resolve(raw)?.0.to_owned());
+                    if let Some(raw) = args.repo.as_deref().map(resolve_cli_repo) {
+                        args.repo = Some(cfg.resolve(&raw)?.0.to_owned());
                     }
                     if client.is_reachable() {
                         client.call(Message::ReleaseRollback(args))?
@@ -889,23 +911,26 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
             let data_dir = RuntimeLayout::resolve()?.data;
             let db_file = store::db_path(&data_dir);
             match cmd.action {
-                wt::WtAction::New(args) => {
+                wt::WtAction::New(mut args) => {
+                    args.repo = resolve_cli_repo(&args.repo);
                     let st = store::Store::open(&db_file)?;
                     wt::create(&st, None, &cfg, &args)?
                 }
                 wt::WtAction::List(args) => {
-                    let repo_name = match &args.repo {
-                        Some(raw) => Some(cfg.resolve(raw)?.0.to_owned()),
+                    let repo_name = match args.repo.as_deref().map(resolve_cli_repo) {
+                        Some(raw) => Some(cfg.resolve(&raw)?.0.to_owned()),
                         None => None,
                     };
                     let ro = store::StoreReadOnly::open_if_exists(&db_file)?;
                     wt::list_ro(ro.as_ref(), repo_name.as_deref())?
                 }
-                wt::WtAction::Rm(args) => {
+                wt::WtAction::Rm(mut args) => {
+                    args.repo = resolve_cli_repo(&args.repo);
                     let st = store::Store::open(&db_file)?;
                     wt::remove(&st, None, &cfg, &args)?
                 }
-                wt::WtAction::Gc(args) => {
+                wt::WtAction::Gc(mut args) => {
+                    args.repo = args.repo.as_deref().map(resolve_cli_repo);
                     let st = store::Store::open(&db_file)?;
                     wt::gc(&st, None, &cfg, &args)?
                 }
@@ -1115,5 +1140,29 @@ mod watch_cli_tests {
             }
             _ => panic!("expected Watch action"),
         }
+    }
+
+    #[test]
+    fn resolve_cli_repo_canonicalizes_existing_paths_and_preserves_slugs() {
+        let cwd = std::env::current_dir()
+            .expect("current_dir")
+            .canonicalize()
+            .expect("canonicalize cwd");
+        assert_eq!(resolve_cli_repo("."), cwd.to_string_lossy());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let nested = tmp.path().join("worktree/sub");
+        fs::create_dir_all(&nested).expect("create nested");
+        let dotted = nested.join("..");
+        let expected = tmp.path().join("worktree").canonicalize().expect("canon");
+        assert_eq!(
+            resolve_cli_repo(&dotted.to_string_lossy()),
+            expected.to_string_lossy()
+        );
+
+        assert_eq!(
+            resolve_cli_repo("personal--lifeos-blood"),
+            "personal--lifeos-blood"
+        );
     }
 }

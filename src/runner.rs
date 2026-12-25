@@ -537,6 +537,37 @@ pub(crate) fn step_env(
     env
 }
 
+pub(crate) fn wave_step_env(
+    layout: &RuntimeLayout,
+    paths: &SandboxPaths,
+    req: &Request,
+    jobs: u64,
+    inherited: &BTreeMap<String, OsString>,
+) -> BTreeMap<String, OsString> {
+    let r = &req.identity.revision;
+    let mut inherited = inherited.clone();
+    if layout.mode == TrustMode::User {
+        inherited.insert("LOCAL_CI_USER_MODE".into(), OsString::from("1"));
+    }
+    let mut base_env = step_env(
+        paths,
+        r,
+        jobs,
+        &inherited,
+        req.prior.passed,
+        req.incremental,
+        &req.env,
+    );
+    base_env.insert("LOCAL_CI_PLANE".into(), OsString::from("1"));
+    base_env.insert("LOCAL_CI_REPO".into(), OsString::from(&r.repo));
+    base_env.insert("LOCAL_CI_DIFF_BASE".into(), OsString::from(&r.prior_sha));
+    base_env.insert("LOCAL_CI_BUILD_SHA".into(), OsString::from(&r.sha));
+    if layout.mode == TrustMode::User {
+        base_env.insert("LOCAL_CI_USER_MODE".into(), OsString::from("1"));
+    }
+    base_env
+}
+
 /// Runs Plane 1 wave verification steps inside `bwrap --unshare-net` (with optional
 /// `Phase::Fetch` for `network_fetch`), canonical `/tmp/ci` mounts, `LOCAL_CI_PLANE=1`,
 /// `LOCAL_CI_USER_MODE=1` in rootless mode, and full `ci.verdict.v1` verification.
@@ -570,27 +601,10 @@ pub(crate) fn execute_wave_sandboxed(
 
     let jobs = affinity_jobs().unwrap_or(1);
     let paths = SandboxPaths::canonical();
-    let mut inherited: BTreeMap<String, OsString> = std::env::vars_os()
+    let inherited: BTreeMap<String, OsString> = std::env::vars_os()
         .filter_map(|(k, v)| k.into_string().ok().map(|k| (k, v)))
         .collect();
-    if layout.mode == TrustMode::User {
-        inherited.insert("LOCAL_CI_USER_MODE".into(), OsString::from("1"));
-    }
-    let mut base_env = step_env(
-        &paths,
-        r,
-        jobs,
-        &inherited,
-        req.prior.passed,
-        req.incremental,
-        &req.env,
-    );
-    base_env.insert("LOCAL_CI_PLANE".into(), OsString::from("1"));
-    base_env.insert("LOCAL_CI_DIFF_BASE".into(), OsString::from(&r.prior_sha));
-    base_env.insert("LOCAL_CI_BUILD_SHA".into(), OsString::from(&r.sha));
-    if layout.mode == TrustMode::User {
-        base_env.insert("LOCAL_CI_USER_MODE".into(), OsString::from("1"));
-    }
+    let base_env = wave_step_env(layout, &paths, req, jobs, &inherited);
 
     let mut report = None;
     for (idx, step) in req.steps.iter().enumerate() {
@@ -1378,6 +1392,85 @@ mod tests {
         assert_eq!(
             env_plane.get("LOCAL_CI_PLANE").map(OsString::as_os_str),
             Some(std::ffi::OsStr::new("1"))
+        );
+    }
+
+    #[test]
+    fn wave_step_env_sets_plane_repo_diff_base_and_preserves_full_gate() {
+        let layout = RuntimeLayout {
+            mode: TrustMode::User,
+            data: PathBuf::from("/tmp/data"),
+            etc: PathBuf::from("/tmp/etc"),
+            socket: PathBuf::from("/tmp/sock"),
+            bin: PathBuf::from("/tmp/local-ci"),
+        };
+        let paths = SandboxPaths::canonical();
+        let rev = Revision {
+            repo: "personal--lifeos-blood".into(),
+            scope: Scope::Landed,
+            git_ref: "refs/heads/main".into(),
+            sha: "b".repeat(40),
+            tree: "c".repeat(40),
+            prior_sha: "a".repeat(40),
+            policy_sha256: "d".repeat(64),
+        };
+        let make_req = |prior_passed: bool| Request {
+            job_id: 7,
+            preparing: true,
+            identity: crate::receipt::Identity {
+                revision: rev.clone(),
+                run_id: 1,
+                attempt: 1,
+            },
+            target: PathBuf::from("/tmp/target"),
+            steps: vec![vec!["./checks/runner/verify".into()]],
+            prior: PriorSeal {
+                passed: prior_passed,
+                ..PriorSeal::default()
+            },
+            pnpm: false,
+            incremental: false,
+            network_fetch: None,
+            verification: None,
+            env: BTreeMap::new(),
+            artifacts: None,
+        };
+
+        let inherited = BTreeMap::new();
+        let targeted = wave_step_env(&layout, &paths, &make_req(true), 4, &inherited);
+        assert_eq!(
+            targeted.get("LOCAL_CI_PLANE").map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            targeted.get("LOCAL_CI_REPO").map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new("personal--lifeos-blood"))
+        );
+        assert_eq!(
+            targeted.get("LOCAL_CI_DIFF_BASE").map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new(&rev.prior_sha))
+        );
+        assert_eq!(
+            targeted.get("LOCAL_CI_BUILD_SHA").map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new(&rev.sha))
+        );
+        assert_eq!(
+            targeted.get("LOCAL_CI_USER_MODE").map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert!(
+            !targeted.contains_key("LOCAL_CI_FULL_GATE"),
+            "LOCAL_CI_FULL_GATE must be absent when prior passed"
+        );
+
+        let full = wave_step_env(&layout, &paths, &make_req(false), 4, &inherited);
+        assert_eq!(
+            full.get("LOCAL_CI_FULL_GATE").map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        assert_eq!(
+            full.get("LOCAL_CI_REPO").map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new("personal--lifeos-blood"))
         );
     }
 

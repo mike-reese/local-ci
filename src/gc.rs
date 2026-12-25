@@ -172,7 +172,7 @@ pub fn prune_with_keep(
             break;
         }
         if !dry_run {
-            fs::remove_dir_all(&path)?;
+            crate::runner::remove_dir_all_writable(&path)?;
         }
         report.removed.push(path);
         report.after -= bytes;
@@ -287,7 +287,7 @@ pub fn prune_all(
                     break;
                 }
                 if !dry_run {
-                    fs::remove_dir_all(&path)?;
+                    crate::runner::remove_dir_all_writable(&path)?;
                 }
                 global.after = global.after.saturating_sub(bytes);
                 global.removed.push(path.clone());

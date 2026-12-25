@@ -1087,13 +1087,48 @@ pub fn has_scratch(data: &Path, job: u64) -> Result<bool> {
     Ok(false)
 }
 
+fn make_dirs_writable(root: &Path) {
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(mode | 0o700));
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(child_meta) = fs::symlink_metadata(&path) {
+                if child_meta.file_type().is_dir() {
+                    make_dirs_writable(&path);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn remove_dir_all_writable(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            make_dirs_writable(path);
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(()),
+                Err(e2) if e2.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e2) => Err(e2),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub fn cleanup(data: &Path, job: u64) -> Result<()> {
     for path in scratch(data, job) {
-        match fs::remove_dir_all(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        remove_dir_all_writable(&path)?;
     }
     Ok(())
 }
@@ -1325,5 +1360,22 @@ mod tests {
         assert!(!env_clean.contains_key(legacy_uds));
         assert!(!env_clean.contains_key(legacy_direct));
         assert!(!env_clean.contains_key("RUSTC_WRAPPER"));
+    }
+
+    #[test]
+    fn cleanup_removes_read_only_nested_directories_in_rootless_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path();
+        let sealed = data.join("jobs/42/out/tmp/nested/sealed");
+        fs::create_dir_all(&sealed)?;
+        fs::write(sealed.join("artifact.txt"), b"sealed")?;
+        fs::set_permissions(
+            sealed.join("artifact.txt"),
+            fs::Permissions::from_mode(0o444),
+        )?;
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555))?;
+        cleanup(data, 42)?;
+        assert!(!data.join("jobs/42/out").exists());
+        Ok(())
     }
 }

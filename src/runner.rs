@@ -799,7 +799,7 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
     let inherited: BTreeMap<String, OsString> = std::env::vars_os()
         .filter_map(|(k, v)| k.into_string().ok().map(|k| (k, v)))
         .collect();
-    let base_env = step_env(
+    let mut base_env = step_env(
         paths,
         r,
         jobs,
@@ -808,6 +808,11 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
         req.incremental,
         &req.env,
     );
+    if req.preparing {
+        base_env
+            .entry("LOCAL_CI_PLANE".into())
+            .or_insert_with(|| OsString::from("1"));
+    }
     let build = |program: &str| {
         let mut cmd = Command::new(program);
         cmd.current_dir(src)
@@ -1036,6 +1041,12 @@ pub fn stage(
             dst_file.sync_all()?;
         }
     }
+    let mut req_env = repo.env.clone();
+    if preparing {
+        req_env
+            .entry("LOCAL_CI_PLANE".to_owned())
+            .or_insert_with(|| "1".to_owned());
+    }
     let req = Request {
         job_id: job,
         preparing,
@@ -1047,7 +1058,7 @@ pub fn stage(
         incremental: repo.incremental,
         network_fetch: repo.network_fetch.clone(),
         verification: verdict::Plan::for_job(repo, id)?,
-        env: repo.env.clone(),
+        env: req_env,
         artifacts: repo.artifacts.clone(),
     };
     atomic(&dir.join("request.json"), &serde_json::to_vec(&req)?, 0o444)?;
@@ -1360,6 +1371,14 @@ mod tests {
         assert!(!env_clean.contains_key(legacy_uds));
         assert!(!env_clean.contains_key(legacy_direct));
         assert!(!env_clean.contains_key("RUSTC_WRAPPER"));
+
+        let mut with_plane = BTreeMap::new();
+        with_plane.insert("LOCAL_CI_PLANE".into(), "1".into());
+        let env_plane = step_env(&paths, &rev, 4, &empty_inherited, true, false, &with_plane);
+        assert_eq!(
+            env_plane.get("LOCAL_CI_PLANE").map(OsString::as_os_str),
+            Some(std::ffi::OsStr::new("1"))
+        );
     }
 
     #[test]

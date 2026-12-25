@@ -1732,6 +1732,8 @@ impl Engine {
         let steps = runner::steps(repo_cfg, &verify_identity);
         ensure!(!steps.is_empty(), "missing check steps for {repo_name}");
         let plan = verdict::Plan::for_job(repo_cfg, &job.identity)?;
+        let mut req_env = repo_cfg.env.clone();
+        req_env.insert("LOCAL_CI_PLANE".to_owned(), "1".to_owned());
         let req = runner::Request {
             job_id: job.job_id,
             preparing: true,
@@ -1743,7 +1745,7 @@ impl Engine {
             incremental: repo_cfg.incremental,
             network_fetch: repo_cfg.network_fetch.clone(),
             verification: plan,
-            env: repo_cfg.env.clone(),
+            env: req_env,
             artifacts: repo_cfg.artifacts.clone(),
         };
 

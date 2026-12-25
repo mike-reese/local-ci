@@ -270,12 +270,20 @@ impl Envelope {
             );
         }
         match self.verdict {
-            Outcome::Passed => ensure!(
-                self.binary_sha256.is_some()
-                    && self.stages.len() == expected.len()
-                    && self.cleanup.dangling_paths.is_empty(),
-                "incomplete verification or cleanup"
-            ),
+            Outcome::Passed => {
+                let targeted = self.mode.as_deref() == Some("targeted");
+                let stages_ok = if targeted {
+                    (self.stages.len() == expected.len() && self.binary_sha256.is_some())
+                        || (!self.stages.is_empty()
+                            && self.stages.last().is_some_and(|s| s.name == "test"))
+                } else {
+                    self.binary_sha256.is_some() && self.stages.len() == expected.len()
+                };
+                ensure!(
+                    stages_ok && self.cleanup.dangling_paths.is_empty(),
+                    "incomplete verification or cleanup"
+                );
+            }
             Outcome::Rejected => ensure!(
                 self.stages.is_empty()
                     || self
@@ -460,6 +468,9 @@ pub fn verified(dir: &Path, job: u64, id: &Identity, plan: &Plan, owner: u32) ->
 
 pub fn check_binary(src: &Path, report: &Envelope, plan: &Plan, owner: u32) -> Result<()> {
     if report.verdict == Outcome::Passed {
+        if report.mode.as_deref() == Some("targeted") && report.binary_sha256.is_none() {
+            return Ok(());
+        }
         let mut file = checked_file(src, Path::new(&plan.verification.binary), owner)?;
         ensure!(file.metadata()?.len() > 0, "empty verified binary");
         let mut hash = Sha256::new();
@@ -578,5 +589,242 @@ mod tests {
             stages: vec!["check".into()],
         };
         assert!(bad_binary.validate_for(false).is_err());
+    }
+
+    fn make_six_stage_plan_and_identity(compiler: PathBuf) -> (Identity, Plan) {
+        use crate::receipt::{Revision, Scope};
+        let policy = Verification {
+            compiler,
+            binary: "out/lifeos".into(),
+            stages: vec![
+                "version".into(),
+                "check".into(),
+                "lint".into(),
+                "test".into(),
+                "build".into(),
+                "smoke".into(),
+            ],
+        };
+        let compiler_sha256 = policy.compiler_hash(false).unwrap();
+        let plan_sha256 = "1".repeat(64);
+        let id = Identity {
+            revision: Revision {
+                repo: "choose-greatness".into(),
+                scope: Scope::Landed,
+                git_ref: "refs/heads/main".into(),
+                sha: "a".repeat(40),
+                tree: "b".repeat(40),
+                prior_sha: "c".repeat(40),
+                policy_sha256: "2".repeat(64),
+            },
+            run_id: 1,
+            attempt: 1,
+        };
+        let plan = Plan {
+            verification: policy,
+            plan_sha256,
+            compiler_sha256,
+        };
+        (id, plan)
+    }
+
+    fn make_stage(name: &str, verdict: Outcome) -> Stage {
+        Stage {
+            name: name.into(),
+            verdict,
+            duration_ms: 10,
+            cpu_ms: Some(5),
+            peak_rss_bytes: Some(4096),
+            cache_hits: Some(1),
+        }
+    }
+
+    fn make_envelope(
+        id: &Identity,
+        plan: &Plan,
+        mode: Option<&str>,
+        binary_sha256: Option<String>,
+        stage_names: &[&str],
+        dangling_paths: Vec<String>,
+    ) -> Envelope {
+        Envelope {
+            schema: "ci.verdict.v1".into(),
+            job_id: 7,
+            attempt: id.attempt,
+            sha: id.revision.sha.clone(),
+            tree: id.revision.tree.clone(),
+            verification_policy_sha256: id.revision.policy_sha256.clone(),
+            compiler_sha256: plan.compiler_sha256.clone(),
+            plan_sha256: plan.plan_sha256.clone(),
+            binary_sha256,
+            verdict: Outcome::Passed,
+            mode: mode.map(str::to_owned),
+            duration_ms: 100,
+            stages: stage_names
+                .iter()
+                .map(|name| make_stage(name, Outcome::Passed))
+                .collect(),
+            work_units: WorkUnits {
+                sql_queries: None,
+                migration_steps: None,
+                max_cone_depth: Some(2),
+                max_reachable_tests: Some(4),
+                test_only_count: Some(0),
+            },
+            cli_replay_token: Some("tok_cli".into()),
+            verify_replay_token: Some("tok_verify".into()),
+            cleanup: Cleanup { dangling_paths },
+        }
+    }
+
+    #[test]
+    fn targeted_mode_accepts_test_prefix_without_binary_and_skips_binary_check() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let compiler = root.join("blood");
+        fs::write(&compiler, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (id, plan) = make_six_stage_plan_and_identity(compiler);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+
+        // (a) mode: Some("targeted") with 4 stages ending at "test" and binary_sha256: None passes
+        let env = make_envelope(
+            &id,
+            &plan,
+            Some("targeted"),
+            None,
+            &["version", "check", "lint", "test"],
+            vec![],
+        );
+        env.validate(7, &id, &plan).unwrap();
+        // out/lifeos does not exist, yet check_binary succeeds because targeted + binary_sha256: None
+        check_binary(&src, &env, &plan, owner).unwrap();
+
+        // If targeted mode DOES provide binary_sha256, check_binary STILL verifies the binary hash!
+        let env_with_hash = make_envelope(
+            &id,
+            &plan,
+            Some("targeted"),
+            Some("f".repeat(64)),
+            &["version", "check", "lint", "test"],
+            vec![],
+        );
+        env_with_hash.validate(7, &id, &plan).unwrap();
+        assert!(check_binary(&src, &env_with_hash, &plan, owner).is_err());
+
+        let bin_path = src.join("out/lifeos");
+        fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+        fs::write(&bin_path, b"elf-payload").unwrap();
+        let actual_hash = hash_file(&bin_path).unwrap();
+        let env_with_real_hash = make_envelope(
+            &id,
+            &plan,
+            Some("targeted"),
+            Some(actual_hash),
+            &["version", "check", "lint", "test"],
+            vec![],
+        );
+        check_binary(&src, &env_with_real_hash, &plan, owner).unwrap();
+    }
+
+    #[test]
+    fn targeted_mode_rejects_missing_test_wrong_order_or_dangling_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let compiler = root.join("blood");
+        fs::write(&compiler, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (id, plan) = make_six_stage_plan_and_identity(compiler);
+
+        // Missing "test" stage (stops at "lint")
+        let missing_test = make_envelope(
+            &id,
+            &plan,
+            Some("targeted"),
+            None,
+            &["version", "check", "lint"],
+            vec![],
+        );
+        assert!(missing_test.validate(7, &id, &plan).is_err());
+
+        // Empty stages
+        let empty_stages = make_envelope(&id, &plan, Some("targeted"), None, &[], vec![]);
+        assert!(empty_stages.validate(7, &id, &plan).is_err());
+
+        // Wrong stage order ("lint" before "check")
+        let wrong_order = make_envelope(
+            &id,
+            &plan,
+            Some("targeted"),
+            None,
+            &["version", "lint", "check", "test"],
+            vec![],
+        );
+        assert!(wrong_order.validate(7, &id, &plan).is_err());
+
+        // Non-empty dangling_paths
+        let dangling = make_envelope(
+            &id,
+            &plan,
+            Some("targeted"),
+            None,
+            &["version", "check", "lint", "test"],
+            vec!["tmp/leak".into()],
+        );
+        assert!(dangling.validate(7, &id, &plan).is_err());
+
+        // Partial prefix past "test" (ends at "build", not "test" and not full)
+        let stops_at_build = make_envelope(
+            &id,
+            &plan,
+            Some("targeted"),
+            None,
+            &["version", "check", "lint", "test", "build"],
+            vec![],
+        );
+        assert!(stops_at_build.validate(7, &id, &plan).is_err());
+    }
+
+    #[test]
+    fn full_and_none_modes_still_reject_partial_stages_or_missing_binary_hash() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let compiler = root.join("blood");
+        fs::write(&compiler, b"#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (id, plan) = make_six_stage_plan_and_identity(compiler);
+        let full_stages = ["version", "check", "lint", "test", "build", "smoke"];
+        let partial_stages = ["version", "check", "lint", "test"];
+        let dummy_hash = Some("e".repeat(64));
+
+        for mode in [Some("full"), None] {
+            // 4 stages with binary_sha256: None -> REJECTED
+            let p_none = make_envelope(&id, &plan, mode, None, &partial_stages, vec![]);
+            assert!(p_none.validate(7, &id, &plan).is_err());
+
+            // 4 stages even WITH binary_sha256: Some(...) -> REJECTED
+            let p_hash = make_envelope(
+                &id,
+                &plan,
+                mode,
+                dummy_hash.clone(),
+                &partial_stages,
+                vec![],
+            );
+            assert!(p_hash.validate(7, &id, &plan).is_err());
+
+            // All 6 stages with binary_sha256: None -> REJECTED
+            let f_none = make_envelope(&id, &plan, mode, None, &full_stages, vec![]);
+            assert!(f_none.validate(7, &id, &plan).is_err());
+
+            // All 6 stages with binary_sha256: Some(...) -> ACCEPTED
+            let f_ok = make_envelope(&id, &plan, mode, dummy_hash.clone(), &full_stages, vec![]);
+            f_ok.validate(7, &id, &plan).unwrap();
+        }
     }
 }

@@ -16,7 +16,47 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tempfile::TempDir;
+
+struct TempDir(tempfile::TempDir);
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self(tempfile::TempDir::new()?))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+fn make_tree_writable(root: &Path) {
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(mode | 0o700));
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(cm) = fs::symlink_metadata(&path) {
+                if cm.file_type().is_dir() {
+                    make_tree_writable(&path);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        make_tree_writable(self.0.path());
+    }
+}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("/usr/bin/git")

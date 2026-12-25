@@ -83,24 +83,28 @@ kill -0 "$(cat "$SCRATCH/daemon.pid")"
 "$BIN" preflight --json | tee "$EVIDENCE_DIR/doctor-preflight.json"
 "$BIN" doctor --repo acme-widget --json | tee "$EVIDENCE_DIR/doctor-repo.json"
 "$BIN" land status --repo acme-widget --json | tee "$EVIDENCE_DIR/doctor-land-status.json"
+USER_CGROUP_CTRL="/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.subtree_control"
+cat "$USER_CGROUP_CTRL" | tee "$EVIDENCE_DIR/doctor-cgroup-controllers.txt"
+grep -qw io "$USER_CGROUP_CTRL"
 ```
 
-Confirm all four conditions.
+Confirm all five conditions.
 
 1. `daemon.pid` refers to a live process we started.
 2. `preflight --json` reports `"ok": true`, `"repositories": 1`, and a 64-char `runner_binary_sha256`.
 3. `doctor --repo acme-widget --json` reports `"acme-widget".ok == true`, `"path"` inside `$SCRATCH/repos/acme-widget`, and non-empty `verification_policy_sha256` and `runner_binary_sha256`.
 4. `land status --repo acme-widget --json` reports `"ok": true` without touching `events_outbox`.
+5. `cgroup.subtree_control` under `user@$(id -u).service` contains `io` so `IOWeight` and `IOAccounting=yes` work across `local-ci-land.slice` and `local-ci-release.slice`. If `io` is missing while the parent `user-$(id -u).slice` delegates it, run rootless `systemctl --user daemon-reexec` to clear the stale `systemd --user` controller mask.
 
 ## Drive
 
 Read [features/README.md](./features/README.md) first, then follow the recipe for each area touched by your change.
 
-- [Plane 1 conveyor and merge](./features/plane1-conveyor-and-merge.md) covers `merge-tree`, structural moves, fail-closed conflicts, `land submit`, auto-supersede, `land cancel`, `land pause`/`resume`, and push events.
+- [Plane 1 conveyor and merge](./features/plane1-conveyor-and-merge.md) covers `merge-tree`, structural moves, fail-closed conflicts, `land submit`, auto-supersede, `land cancel`, `land pause`/`resume`, push events, `local-ci-land.slice` transient scopes with `--expand-environment=no`, V-06 clean sandbox env, and race-free cgroup `memory.peak` capture.
 - [Plane 2 coalesced release](./features/plane2-coalesced-release.md) covers `release status`, `release cancel`, `release rollback`, `land breaker`, `verify-release`, and `local-ci-release.slice` isolation.
-- [Worktrees and symmetric GC](./features/worktrees-and-symmetric-gc.md) covers `wt new`, `wt list`, `wt rm`, `wt gc`, cancel retention, dirty protection, follow-up commit protection, and live-deploy gating.
-- [Isolation and trust boundary](./features/isolation-and-trust-boundary.md) covers `bwrap --unshare-net`, split `runner_binary_sha256` vs `verification_policy_sha256`, Ed25519 receipt tampering, `reconcile-refs`, `probe-remote`, and break-glass boundaries.
-- [Anti-patterns and zero caps](./features/anti-patterns-and-zero-caps.md) covers repo/language agnosticism, zero static caps, `MonotoneRepairTracker` termination, and zero-amplification read isolation.
+- [Worktrees and symmetric GC](./features/worktrees-and-symmetric-gc.md) covers `wt new`, `wt list`, `wt rm`, `wt gc`, cancel retention, dirty protection, follow-up commit protection, live-deploy gating, and `cache/targets/<repo>/` hex-64 cache-boundary separation.
+- [Isolation and trust boundary](./features/isolation-and-trust-boundary.md) covers `bwrap --unshare-net` and `--clearenv` V-06 env invariance, `--expand-environment=no`, split `runner_binary_sha256` vs `verification_policy_sha256`, Ed25519 receipt tampering, `reconcile-refs`, `probe-remote`, active `io` cgroup delegation, `workstation/policy/units.py` unit ownership, and break-glass boundaries.
+- [Anti-patterns and zero caps](./features/anti-patterns-and-zero-caps.md) covers repo/language agnosticism, zero static caps in `src/` and slice wrappers, `MonotoneRepairTracker` termination, and zero-amplification read isolation.
 
 Run the native architectural property suite and TLA+ formal suite as part of full verification.
 

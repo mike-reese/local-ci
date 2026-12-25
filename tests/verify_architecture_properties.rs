@@ -3,6 +3,7 @@ use local_ci::engine::{
     plane1_scope_unit_name, plane1_slice_argv, plane2_slice_argv, Engine, MonotoneRepairTracker,
     RepairProgress, LAND_SLICE,
 };
+use local_ci::gc;
 use local_ci::land::{
     self, advance_release, mark_landed, LandCancelArgs, LandSubmitArgs, ReleaseAdvance,
 };
@@ -1792,5 +1793,135 @@ fn plane1_scope_exec_captures_memory_peak_and_preserves_bwrap_clearenv() {
     assert!(
         peak_rss.is_some_and(|v| v > 0),
         "expected delivery_stage_spans.peak_rss_bytes > 0 from cgroup memory.peak, got {peak_rss:?}"
+    );
+    let view_peak_rss: Option<i64> = conn
+        .query_row(
+            "SELECT peak_rss_bytes FROM v1_delivery_stage_span WHERE repository = 'acme-scope-wave' AND stage_id = 'verifying' ORDER BY started_ms DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        view_peak_rss, peak_rss,
+        "v1_delivery_stage_span must project delivery_stage_spans.peak_rss_bytes unchanged"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Cache-boundary integrity (src/gc.rs hex-64 invariant)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_cache_boundary_rejects_non_hex64_and_ignores_sibling_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let repo_dir = dir.path().join("acme-cache");
+    init_synthetic_repo(&repo_dir);
+    let reg = make_registry("acme-cache", repo_dir, false);
+
+    let repo_root = gc::root(&data_dir, "acme-cache");
+    let valid_old = repo_root.join("a".repeat(64));
+    let valid_new = repo_root.join("b".repeat(64));
+
+    // Seed two valid hex-64 target dirs with distinct mtimes and non-zero payload bytes.
+    let lease_old = gc::acquire(&valid_old).unwrap();
+    fs::write(valid_old.join("artifact-old.bin"), vec![1u8; 16_384]).unwrap();
+    lease_old
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+        .unwrap();
+    drop(lease_old);
+
+    let lease_new = gc::acquire(&valid_new).unwrap();
+    fs::write(valid_new.join("artifact-new.bin"), vec![2u8; 16_384]).unwrap();
+    lease_new
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000))
+        .unwrap();
+    drop(lease_new);
+
+    // Seed sibling scratch directories outside cache/targets/ (e.g. plane2-shadow/).
+    let plane2_shadow = data_dir.join("cache/plane2-shadow/release-1");
+    fs::create_dir_all(&plane2_shadow).unwrap();
+    let shadow_artifact = plane2_shadow.join("bundle.bin");
+    fs::write(&shadow_artifact, b"plane2-shadow-payload").unwrap();
+
+    // Clean targets/<repo>/ passes recover, prune_with_keep, and prune_all while leaving siblings intact.
+    gc::recover(&repo_root).unwrap();
+    let pruned = gc::prune_with_keep(&repo_root, 0, 1, false).unwrap();
+    assert_eq!(pruned.removed, vec![valid_old.clone()]);
+    assert!(!valid_old.exists(), "oldest hex-64 target should be pruned");
+    assert!(valid_new.exists(), "kept newest hex-64 target must remain");
+    assert_eq!(
+        fs::read(&shadow_artifact).unwrap(),
+        b"plane2-shadow-payload",
+        "sibling plane2-shadow/ outside targets/ must remain untouched"
+    );
+
+    let global_clean = gc::prune_all(&data_dir, &reg, Some(0), 1, false).unwrap();
+    assert!(
+        global_clean.removed.is_empty(),
+        "keep_newest=1 must preserve the single remaining hex-64 entry"
+    );
+    assert_eq!(
+        fs::read(&shadow_artifact).unwrap(),
+        b"plane2-shadow-payload",
+        "prune_all must ignore sibling directories outside cache/targets/"
+    );
+
+    // Non-hex-64 directory placed inside targets/<repo>/ must fail closed on recover and prune.
+    let foreign_dir = repo_root.join("plane2-shadow");
+    fs::create_dir_all(&foreign_dir).unwrap();
+    fs::write(foreign_dir.join("scratch.txt"), b"foreign").unwrap();
+
+    let recover_err = gc::recover(&repo_root).unwrap_err();
+    assert!(
+        recover_err.to_string().contains("unexpected target entry"),
+        "expected unexpected target entry error, got: {recover_err}"
+    );
+    let prune_dry_err = gc::prune_with_keep(&repo_root, 0, 0, true).unwrap_err();
+    assert!(
+        prune_dry_err
+            .to_string()
+            .contains("unrecognized cache entry"),
+        "expected unrecognized cache entry error, got: {prune_dry_err}"
+    );
+    let prune_live_err = gc::prune_with_keep(&repo_root, 0, 0, false).unwrap_err();
+    assert!(
+        prune_live_err
+            .to_string()
+            .contains("unrecognized cache entry"),
+        "expected unrecognized cache entry error, got: {prune_live_err}"
+    );
+    assert!(
+        gc::prune_all(&data_dir, &reg, None, 0, false).is_err(),
+        "prune_all must fail closed when targets/<repo>/ holds a non-hex-64 directory"
+    );
+    assert!(
+        valid_new.exists() && foreign_dir.exists(),
+        "fail-closed prune must not delete entries on error"
+    );
+    fs::remove_dir_all(&foreign_dir).unwrap();
+
+    // Non-hex-64 regular file and uppercase 64-char hex directory must also fail closed.
+    let stray_file = repo_root.join("stray.txt");
+    fs::write(&stray_file, b"stray").unwrap();
+    assert!(gc::recover(&repo_root).is_err());
+    assert!(gc::prune_with_keep(&repo_root, 0, 0, false).is_err());
+    fs::remove_file(&stray_file).unwrap();
+
+    let upper_hex_dir = repo_root.join("A".repeat(64));
+    fs::create_dir_all(&upper_hex_dir).unwrap();
+    assert!(gc::recover(&repo_root).is_err());
+    assert!(gc::prune_with_keep(&repo_root, 0, 0, false).is_err());
+    fs::remove_dir_all(&upper_hex_dir).unwrap();
+
+    // Removing the offending entries restores normal recovery and pruning while keeping plane2-shadow/.
+    gc::recover(&repo_root).unwrap();
+    let final_prune = gc::prune_with_keep(&repo_root, 0, 0, false).unwrap();
+    assert_eq!(final_prune.removed, vec![valid_new.clone()]);
+    assert!(!valid_new.exists());
+    assert_eq!(
+        fs::read(&shadow_artifact).unwrap(),
+        b"plane2-shadow-payload",
+        "sibling plane2-shadow/ must survive full target pruning"
     );
 }

@@ -8,7 +8,7 @@ Plane 2 coalesces landed commits into isolated release cycles, protects producti
 - `p2-release-controls` cancels an in-flight release or rolls back a live release to `deployed_from_sha`.
 - `p2-release-breaker` trips a culprit footprint fence with `land breaker trip` and lists fences with `land breaker list`.
 - `p2-verify-release` rejects any SHA lacking either a passed Landed Ed25519 receipt or an unexpired exact-SHA `V-04-BREAK-GLASS` exception.
-- `p2-release-slice` wraps Plane 2 publish hooks in `systemd-run --user --scope --quiet --slice=local-ci-release.slice --` with zero static caps.
+- `p2-release-slice` wraps Plane 2 publish hooks in `systemd-run --user --scope --quiet --slice=local-ci-release.slice --` with zero `-p` or `--property` static caps, matching Plane 1 `local-ci-land.slice` isolation.
 
 ## How to get to it (user POV)
 
@@ -35,3 +35,4 @@ Preconditions:
 - `land breaker list` returns only active breakers by default. Pass `--all` when verifying cleared breakers after a fix release reaches `live`.
 - `verify-release` never falls back to a `review`-scoped receipt or a `failed` receipt. Only a verified `landed` `passed` receipt or an unexpired exact-SHA `V-04-BREAK-GLASS` exception passes.
 - Setting `LOCAL_CI_NO_SYSTEMD_RUN=1` bypasses `systemd-run` when testing in containers without a user systemd bus. Do not leave that variable exported when testing slice execution on the workstation.
+- Keep Plane 2 shadow or release scratch directories outside `/var/lib/local-ci/cache/targets/<repo>/` (for example in a sibling directory such as `/var/lib/local-ci/cache/plane2-shadow/`). `src/gc.rs` enforces hex-64 entries inside `targets/<repo>/` and fails closed on foreign directories.

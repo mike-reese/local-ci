@@ -589,7 +589,7 @@ fn plane1_remote_cas_push_with_lease_and_publishing_wal_crash_reconciliation() {
 
 #[test]
 fn plane2_enforces_ed25519_sig_wraps_release_slice_and_supersedes_pre_cutover() {
-    // 1. Verify systemd-run --user --scope --quiet --slice=local-ci-release.slice wrapping!
+    // 1. Verify systemd-run --user --scope --collect --quiet --slice=local-ci-release.slice wrapping!
     let wrapped = plane2_slice_argv(&["/usr/bin/echo".into(), "hi".into()], true);
     assert_eq!(
         wrapped,
@@ -597,6 +597,7 @@ fn plane2_enforces_ed25519_sig_wraps_release_slice_and_supersedes_pre_cutover() 
             "/usr/bin/systemd-run",
             "--user",
             "--scope",
+            "--collect",
             "--quiet",
             "--slice=local-ci-release.slice",
             "--",

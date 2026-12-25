@@ -57,18 +57,21 @@ pub fn plane1_scope_unit_name(job_id: &str, step_idx: usize) -> String {
 }
 
 /// Wraps a Plane 1 wave command inside
-/// `systemd-run --user --scope --quiet --slice=local-ci-land.slice --unit=<unit> --expand-environment=no -- ...`
+/// `systemd-run --user --scope --collect --quiet --slice=local-ci-land.slice --unit=<unit> --expand-environment=no -- ...`
 /// when `use_systemd_run` is enabled (zero static compute caps or property overrides).
+/// `--collect` sets `CollectMode=inactive-or-failed` so OOM-killed or failed transient scopes
+/// unload cleanly once `local-ci` has captured their outcome instead of sticking in `systemctl --failed`.
 pub fn plane1_slice_argv(argv: &[String], unit_name: &str, use_systemd_run: bool) -> Vec<String> {
     if !use_systemd_run || argv.is_empty() {
         return argv.to_vec();
     }
     let slice_arg = format!("--slice={LAND_SLICE}");
     let unit_arg = format!("--unit={unit_name}");
-    let mut wrapped = Vec::with_capacity(argv.len() + 8);
+    let mut wrapped = Vec::with_capacity(argv.len() + 9);
     wrapped.push("/usr/bin/systemd-run".to_owned());
     wrapped.push("--user".to_owned());
     wrapped.push("--scope".to_owned());
+    wrapped.push("--collect".to_owned());
     wrapped.push("--quiet".to_owned());
     wrapped.push(slice_arg);
     wrapped.push(unit_arg);
@@ -105,6 +108,7 @@ pub(crate) fn plane1_systemd_run_available() -> bool {
         cmd.args([
             "--user",
             "--scope",
+            "--collect",
             "--quiet",
             &format!("--slice={LAND_SLICE}"),
             "--expand-environment=no",
@@ -119,17 +123,20 @@ pub(crate) fn plane1_systemd_run_available() -> bool {
     })
 }
 
-/// Wraps a Plane 2 release command inside `systemd-run --user --scope --quiet --slice=local-ci-release.slice -- ...`
+/// Wraps a Plane 2 release command inside `systemd-run --user --scope --collect --quiet --slice=local-ci-release.slice -- ...`
 /// when `use_systemd_run` is enabled.
+/// `--collect` sets `CollectMode=inactive-or-failed` so OOM-killed or failed transient scopes
+/// unload cleanly after `local-ci` records the release outcome.
 pub fn plane2_slice_argv(argv: &[String], use_systemd_run: bool) -> Vec<String> {
     if !use_systemd_run || argv.is_empty() {
         return argv.to_vec();
     }
     let slice_arg = format!("--slice={RELEASE_SLICE}");
-    let mut wrapped = Vec::with_capacity(argv.len() + 6);
+    let mut wrapped = Vec::with_capacity(argv.len() + 7);
     wrapped.push("/usr/bin/systemd-run".to_owned());
     wrapped.push("--user".to_owned());
     wrapped.push("--scope".to_owned());
+    wrapped.push("--collect".to_owned());
     wrapped.push("--quiet".to_owned());
     wrapped.push(slice_arg);
     wrapped.push("--".to_owned());
@@ -149,6 +156,7 @@ fn systemd_run_user_available() -> bool {
             .args([
                 "--user",
                 "--scope",
+                "--collect",
                 "--quiet",
                 &format!("--slice={RELEASE_SLICE}"),
                 "--",

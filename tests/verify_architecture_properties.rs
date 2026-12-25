@@ -1411,19 +1411,20 @@ fn plane2_slice_isolation_without_static_caps() {
     ];
     let wrapped = plane2_slice_argv(&raw, true);
     assert_eq!(
-        &wrapped[..6],
+        &wrapped[..7],
         &[
             "/usr/bin/systemd-run",
             "--user",
             "--scope",
+            "--collect",
             "--quiet",
             "--slice=local-ci-release.slice",
             "--",
         ]
     );
-    assert_eq!(&wrapped[6..], raw.as_slice());
+    assert_eq!(&wrapped[7..], raw.as_slice());
 
-    for arg in &wrapped[..6] {
+    for arg in &wrapped[..7] {
         for forbidden in [
             "CPUQuota",
             "MemoryHigh",
@@ -1488,11 +1489,12 @@ fn plane1_slice_isolation_without_static_caps() {
     let wrapped = plane1_slice_argv(&raw, &u1, true);
     let expected_unit_arg = format!("--unit={u1}");
     assert_eq!(
-        &wrapped[..8],
+        &wrapped[..9],
         &[
             "/usr/bin/systemd-run",
             "--user",
             "--scope",
+            "--collect",
             "--quiet",
             "--slice=local-ci-land.slice",
             expected_unit_arg.as_str(),
@@ -1500,9 +1502,9 @@ fn plane1_slice_isolation_without_static_caps() {
             "--",
         ]
     );
-    assert_eq!(&wrapped[8..], raw.as_slice());
+    assert_eq!(&wrapped[9..], raw.as_slice());
 
-    for arg in &wrapped[..8] {
+    for arg in &wrapped[..9] {
         for forbidden in [
             "CPUQuota",
             "MemoryHigh",
@@ -1706,6 +1708,36 @@ fn plane1_scope_exec_captures_memory_peak_and_preserves_bwrap_clearenv() {
         .parse()
         .expect("u64 peak bytes");
     assert!(fail_peak > 0, "expected non-zero memory.peak on exit 42");
+    // Verify --collect sets CollectMode=inactive-or-failed on live Plane 2 scopes too
+    // so OOM-killed or failed transient scopes unload cleanly after local-ci handles them.
+    let p2_collect_argv = plane2_slice_argv(
+        &[
+            "/usr/bin/sh".into(),
+            "-c".into(),
+            r#"unit=$(awk -F/ '/\.scope$/ {print $NF; exit}' /proc/self/cgroup); /usr/bin/systemctl --user show "$unit" -p CollectMode --value"#.into(),
+        ],
+        true,
+    );
+    let p2_out = Command::new(&p2_collect_argv[0])
+        .args(&p2_collect_argv[1..])
+        .output()
+        .expect("running plane2 collect-mode probe");
+    assert_eq!(p2_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&p2_out.stdout).trim(),
+        "inactive-or-failed",
+        "plane2 transient scope must run with CollectMode=inactive-or-failed"
+    );
+
+    // Verify --collect leaves zero failed transient scope behind after non-zero exit.
+    let failed_check = Command::new("/usr/bin/systemctl")
+        .args(["--user", "is-failed", &unit_fail])
+        .output()
+        .expect("checking failed state of collected scope");
+    assert!(
+        !failed_check.status.success(),
+        "transient scope {unit_fail} must be garbage-collected on failure (CollectMode=inactive-or-failed)"
+    );
 
     // Part B: End-to-end Plane 1 conveyor wave using real CI_BIN populates
     // delivery_stage_spans.peak_rss_bytes > 0 and keeps XDG/DBUS out of sandbox.

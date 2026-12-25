@@ -1,9 +1,13 @@
 use crate::config::{now_ms, run_declarative_hook, slug, Registry, Repo};
-use crate::store::{make_id, EventBus, LeaseState, NewLease, Plane1State, Store, StoreReadOnly};
+use crate::store::{
+    make_id, EventBus, LeaseState, NewLease, Plane1State, Store, StoreReadOnly, SubmissionRow,
+};
 use crate::vcs;
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -73,7 +77,7 @@ fn build_targets_root() -> Result<PathBuf> {
     Ok(PathBuf::from(DEFAULT_BUILD_TARGETS_ROOT))
 }
 
-fn worktree_parent_for(repo_path: &Path) -> Result<PathBuf> {
+pub fn worktree_parent_for(repo_path: &Path) -> Result<PathBuf> {
     let canon = repo_path
         .canonicalize()
         .with_context(|| format!("canonicalizing {}", repo_path.display()))?;
@@ -83,6 +87,115 @@ fn worktree_parent_for(repo_path: &Path) -> Result<PathBuf> {
         .context("repository directory name")?;
     let parent = canon.parent().context("repository parent directory")?;
     Ok(parent.join(format!("{name}-wt")))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EphemeralOwner {
+    pub pid: u32,
+    pub boot_id: String,
+    pub kind: String,
+    pub repo: String,
+    pub created_ms: u64,
+}
+
+pub fn current_boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+pub fn is_owner_alive(pid: u32, boot_id: &str) -> bool {
+    if pid == 0 || boot_id != current_boot_id() {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    matches!(err.raw_os_error(), Some(libc::EPERM))
+}
+
+pub fn ephemeral_owner_file(ephemeral_root: &Path, entry_name: &str) -> PathBuf {
+    ephemeral_root.join(format!(".owner-{entry_name}.json"))
+}
+
+/// Unconditionally sweeps stale `.ephemeral/*` directories whose `(pid, boot_id)` owner
+/// is dead (or missing/corrupt), checking both `<repo>-wt/.ephemeral` and `<repo>/.ephemeral`.
+pub fn sweep_stale_ephemerals(
+    registry: &Registry,
+    repo_filter: Option<&str>,
+    dry_run: bool,
+) -> Result<Vec<Value>> {
+    let mut swept = Vec::new();
+    for (repo_name, repo_cfg) in &registry.repos {
+        if let Some(filter) = repo_filter {
+            if filter != repo_name {
+                continue;
+            }
+        }
+        let mut roots = vec![repo_cfg.path.join(".ephemeral")];
+        if let Ok(wt_parent) = worktree_parent_for(&repo_cfg.path) {
+            roots.push(wt_parent.join(".ephemeral"));
+        }
+        for eph_root in roots {
+            if !eph_root.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&eph_root) else {
+                continue;
+            };
+            let mut pruned_any = false;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with(".owner-") {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let owner_path = ephemeral_owner_file(&eph_root, name_str);
+                let inner_owner = path.join(".local-ci-owner.json");
+                let owner: Option<EphemeralOwner> = fs::read(&owner_path)
+                    .or_else(|_| fs::read(&inner_owner))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+
+                let alive = owner
+                    .as_ref()
+                    .is_some_and(|o| is_owner_alive(o.pid, &o.boot_id));
+                if alive {
+                    continue;
+                }
+                if !dry_run {
+                    let path_str = path.to_string_lossy().into_owned();
+                    let _ = vcs::git(
+                        &repo_cfg.path,
+                        &["worktree", "remove", "--force", &path_str],
+                    );
+                    let _ = fs::remove_dir_all(&path);
+                    let _ = fs::remove_file(&owner_path);
+                    pruned_any = true;
+                }
+                swept.push(json!({
+                    "repo": repo_name,
+                    "path": path,
+                    "entry": name_str,
+                    "owner_pid": owner.as_ref().map(|o| o.pid),
+                    "owner_boot_id": owner.as_ref().map(|o| o.boot_id.as_str()),
+                    "dry_run": dry_run,
+                }));
+            }
+            if pruned_any {
+                let _ = vcs::git(&repo_cfg.path, &["worktree", "prune"]);
+            }
+        }
+    }
+    Ok(swept)
 }
 
 /// Scans `/proc/[0-9]*/cwd` for any live process whose current working directory
@@ -116,6 +229,54 @@ pub fn find_cwd_holders(worktree_path: &Path) -> Vec<u32> {
     }
     holders.sort_unstable();
     holders
+}
+
+/// Scans `/proc/[0-9]*/fd/*` for any live process holding an open file descriptor
+/// targeting `worktree_path` or a file/directory inside it.
+pub fn find_fd_holders(worktree_path: &Path) -> Vec<u32> {
+    let target = match worktree_path.canonicalize() {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut holders = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for fd_entry in fds.flatten() {
+            if let Ok(link) = fs::read_link(fd_entry.path()) {
+                if link == target || link.starts_with(&target) {
+                    holders.push(pid);
+                    break;
+                }
+            }
+        }
+    }
+    holders.sort_unstable();
+    holders
+}
+
+pub fn find_process_holders(worktree_path: &Path) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    let cwd_pids = find_cwd_holders(worktree_path);
+    let fd_pids = find_fd_holders(worktree_path);
+    let mut all: Vec<u32> = cwd_pids.iter().chain(&fd_pids).copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    (cwd_pids, fd_pids, all)
 }
 
 fn is_worktree_clean(worktree_path: &Path) -> Result<bool> {
@@ -269,10 +430,10 @@ pub fn remove(
 
     let wt_path = Path::new(&lease.worktree_path);
     if !args.force && wt_path.exists() {
-        let holders = find_cwd_holders(wt_path);
+        let (_, _, holders) = find_process_holders(wt_path);
         ensure!(
             holders.is_empty(),
-            "refusing to remove worktree {} with live cwd holders: {:?}",
+            "refusing to remove worktree {} with live cwd/fd holders: {:?}",
             wt_path.display(),
             holders
         );
@@ -322,6 +483,36 @@ fn requires_plane2_live(repo_cfg: &Repo, deploy_state: Option<&str>) -> bool {
     matches!(deploy_state, Some(s) if s != "not_applicable")
 }
 
+/// Traverses `supersedes_id` and `repair_of_id` chains starting from `root_sub` to find
+/// whether any descendant reached terminal `Landed` (and `live` for Plane 2 repos).
+fn resolve_terminal_descendant(
+    ro: &StoreReadOnly,
+    root_sub: &SubmissionRow,
+    repo_cfg: &Repo,
+) -> Result<Option<SubmissionRow>> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root_sub.submission_id.clone());
+    queue.push_back(root_sub.clone());
+
+    let mut landed_candidate: Option<SubmissionRow> = None;
+    while let Some(curr) = queue.pop_front() {
+        if curr.state == Plane1State::Landed {
+            let deploy_state = curr.deploy_state.as_deref();
+            if !requires_plane2_live(repo_cfg, deploy_state) || deploy_state == Some("live") {
+                return Ok(Some(curr));
+            }
+            landed_candidate = Some(curr.clone());
+        }
+        for child in ro.find_descendant_submissions(&curr.submission_id)? {
+            if visited.insert(child.submission_id.clone()) {
+                queue.push_back(child);
+            }
+        }
+    }
+    Ok(landed_candidate)
+}
+
 pub fn gc(
     store: &Store,
     bus: Option<&EventBus>,
@@ -332,6 +523,7 @@ pub fn gc(
         Some(raw) => Some(registry.resolve(raw)?.0.to_owned()),
         None => None,
     };
+    let swept_ephemerals = sweep_stale_ephemerals(registry, filter_repo.as_deref(), args.dry_run)?;
     let ro = store.open_readonly()?;
     let leases = ro.list_leases(filter_repo.as_deref())?;
 
@@ -369,15 +561,33 @@ pub fn gc(
             continue;
         }
 
-        // 2. Must have a terminal_sha and HEAD must match lease.terminal_sha.
-        let Some(terminal_sha) = &lease.terminal_sha else {
+        // 2. Resolve terminal lineage: either direct lease.terminal_sha OR a terminal
+        // descendant via supersedes_id / repair_of_id chains!
+        let lineage_terminal = match &linked_sub {
+            Some(sub) => resolve_terminal_descendant(&ro, sub, repo_cfg)?,
+            None => None,
+        };
+        let mut allowed_heads = Vec::new();
+        if let Some(t_sha) = &lease.terminal_sha {
+            allowed_heads.push(t_sha.clone());
+        }
+        if let Some(desc) = &lineage_terminal {
+            if let Some(sub) = &linked_sub {
+                allowed_heads.push(sub.head_sha.clone());
+            }
+            if let Some(t_sha) = &desc.terminal_sha {
+                allowed_heads.push(t_sha.clone());
+            }
+            allowed_heads.push(desc.head_sha.clone());
+        }
+        if allowed_heads.is_empty() {
             retained.push(json!({
                 "lease_id": lease.lease_id,
                 "slug": lease.slug,
                 "reason": "no_terminal_sha",
             }));
             continue;
-        };
+        }
 
         let wt_path = Path::new(&lease.worktree_path);
         if !wt_path.exists() {
@@ -400,19 +610,20 @@ pub fn gc(
                 continue;
             }
         };
-        if &head_sha != terminal_sha {
+        if !allowed_heads.contains(&head_sha) {
             retained.push(json!({
                 "lease_id": lease.lease_id,
                 "slug": lease.slug,
                 "reason": "head_diverged_from_terminal_sha",
                 "head_sha": head_sha,
-                "terminal_sha": terminal_sha,
+                "terminal_sha": lease.terminal_sha,
             }));
             continue;
         }
 
-        // 3. For Plane 2 repos, deploy_state MUST be `live`.
-        let deploy_state = linked_sub.as_ref().and_then(|s| s.deploy_state.as_deref());
+        // 3. For Plane 2 repos, deploy_state MUST be `live` on either the submission or its landed descendant.
+        let effective_sub = lineage_terminal.as_ref().or(linked_sub.as_ref());
+        let deploy_state = effective_sub.and_then(|s| s.deploy_state.as_deref());
         if requires_plane2_live(repo_cfg, deploy_state) && deploy_state != Some("live") {
             retained.push(json!({
                 "lease_id": lease.lease_id,
@@ -440,14 +651,28 @@ pub fn gc(
             continue;
         }
 
-        // 5. Zero live `/proc/*/cwd` holders.
-        let holders = find_cwd_holders(wt_path);
-        if !holders.is_empty() {
+        // 5. Zero live `/proc/*/cwd` AND `/proc/*/fd` holders; if held, transition to `reclaiming`.
+        let (cwd_pids, fd_pids, all_pids) = find_process_holders(wt_path);
+        if !all_pids.is_empty() {
+            if !args.dry_run && lease.state != LeaseState::Reclaiming {
+                let (_, seq) = store.transition_lease(&lease.lease_id, LeaseState::Reclaiming)?;
+                if let Some(bus) = bus {
+                    bus.publish(seq);
+                }
+            }
+            let reason = if !cwd_pids.is_empty() {
+                "live_cwd_holders"
+            } else {
+                "live_fd_holders"
+            };
             retained.push(json!({
                 "lease_id": lease.lease_id,
                 "slug": lease.slug,
-                "reason": "live_cwd_holders",
-                "pids": holders,
+                "reason": reason,
+                "pids": all_pids,
+                "cwd_pids": cwd_pids,
+                "fd_pids": fd_pids,
+                "lease_state": LeaseState::Reclaiming.as_str(),
             }));
             continue;
         }
@@ -469,9 +694,13 @@ pub fn gc(
         }
 
         // Re-check holders & cleanliness right before removal.
-        if !find_cwd_holders(wt_path).is_empty() || !is_worktree_clean(wt_path)? {
-            let (_, seq_back) =
-                store.transition_lease(&lease.lease_id, LeaseState::RetainedDirty)?;
+        if !find_process_holders(wt_path).2.is_empty() || !is_worktree_clean(wt_path)? {
+            let next_state = if !is_worktree_clean(wt_path)? {
+                LeaseState::RetainedDirty
+            } else {
+                LeaseState::Reclaiming
+            };
+            let (_, seq_back) = store.transition_lease(&lease.lease_id, next_state)?;
             if let Some(bus) = bus {
                 bus.publish(seq_back);
             }
@@ -513,5 +742,6 @@ pub fn gc(
         "dry_run": args.dry_run,
         "reaped": reaped,
         "retained": retained,
+        "swept_ephemerals": swept_ephemerals,
     }))
 }

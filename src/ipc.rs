@@ -233,6 +233,9 @@ pub enum Message {
         #[serde(default)]
         active_only: bool,
     },
+    ReleaseStatus(land::ReleaseStatusArgs),
+    ReleaseCancel(land::ReleaseCancelArgs),
+    ReleaseRollback(land::ReleaseRollbackArgs),
     ReconcileRefs {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repo: Option<String>,
@@ -294,6 +297,7 @@ pub(crate) fn dispatch_with_peer(
         | Message::Wait { .. }
         | Message::LandStatus { .. }
         | Message::BreakerList { .. }
+        | Message::ReleaseStatus(_)
         | Message::VerifyRelease { .. }
         | Message::BreakGlassList(_)
         | Message::ReconcileRefs { .. } => {
@@ -342,6 +346,9 @@ pub(crate) fn dispatch_with_peer(
         Message::BreakerList { repo, active_only } => {
             engine.breaker_list(repo.as_deref(), active_only)?
         }
+        Message::ReleaseStatus(args) => engine.release_status(&args)?,
+        Message::ReleaseCancel(args) => engine.release_cancel(&args)?,
+        Message::ReleaseRollback(args) => engine.release_rollback(&args)?,
         Message::ReconcileRefs { repo } => engine.reconcile_refs(repo.as_deref())?,
         Message::VerifyRelease { repo, sha } => {
             let auth = engine.verify_plane2_release(&repo, &sha)?;

@@ -215,7 +215,6 @@ pub(crate) struct SandboxPaths {
     pub cargo_registry_src: PathBuf,
     pub pnpm: PathBuf,
     pub npm_cache: PathBuf,
-    pub sccache_uds: PathBuf,
 }
 
 impl SandboxPaths {
@@ -231,8 +230,7 @@ impl SandboxPaths {
         Self {
             root: dir.to_path_buf(),
             src: dir.join("src"),
-            tmp: tmp.clone(),
-            sccache_uds: tmp.join("sccache.sock"),
+            tmp,
             cargo_registry_index: registry.join("index"),
             cargo_registry_cache: registry.join("cache"),
             cargo_registry_src: registry.join("src"),
@@ -397,8 +395,9 @@ fn prepare_mountpoints(
     Ok(())
 }
 
+pub(crate) use isolation::create_scratch;
 #[cfg(test)]
-pub(crate) use isolation::{create_scratch, prepare, prepare_for_worker, sandbox};
+pub(crate) use isolation::{prepare, prepare_for_worker, sandbox};
 
 pub fn worker_steps(job_id: u64, jobs: u64, request_digest: &str) -> Result<()> {
     let euid = rustix::process::geteuid().as_raw();
@@ -526,32 +525,143 @@ pub(crate) fn step_env(
         "LOCAL_CI_WEB_VENDOR_CACHE",
         paths.target.join("web-cache/vendor").into_os_string(),
     );
-    put("SCCACHE_DIRECT", "false".into());
     put("npm_config_cache", paths.npm_cache.as_os_str().to_owned());
-    for key in [
-        "LOCAL_CI_USER_MODE",
-        "RUSTUP_HOME",
-        "SCCACHE_DIR",
-        "SCCACHE_LOCAL_RW_MODE",
-        "SCCACHE_MAX_FRAME_LENGTH",
-    ] {
+    for key in ["LOCAL_CI_USER_MODE", "RUSTUP_HOME"] {
         if let Some(val) = inherited.get(key).filter(|v| !v.is_empty()) {
             put(key, val.clone());
         }
     }
-    if inherited.contains_key("SCCACHE_DIR") || inherited.contains_key("SCCACHE_SERVER_UDS") {
-        put(
-            "SCCACHE_SERVER_UDS",
-            paths.sccache_uds.as_os_str().to_owned(),
-        );
-    }
     if r.scope == Scope::Landed && !prior_passed {
         put("LOCAL_CI_FULL_GATE", "1".into());
     }
-    if !incremental && inherited.contains_key("SCCACHE_DIR") {
-        put("RUSTC_WRAPPER", "/usr/bin/sccache".into());
-    }
     env
+}
+
+/// Runs Plane 1 wave verification steps inside `bwrap --unshare-net` (with optional
+/// `Phase::Fetch` for `network_fetch`), canonical `/tmp/ci` mounts, `LOCAL_CI_PLANE=1`,
+/// `LOCAL_CI_USER_MODE=1` in rootless mode, and full `ci.verdict.v1` verification.
+pub(crate) fn execute_wave_sandboxed(
+    layout: &RuntimeLayout,
+    dir: &Path,
+    req: &Request,
+    require_disk: bool,
+) -> Result<Option<verdict::Envelope>> {
+    let r = &req.identity.revision;
+    let src = dir.join("src");
+    let out = dir.join("out");
+    ensure!(
+        !req.steps.is_empty()
+            && vcs::rev(&src, "HEAD")? == r.sha
+            && vcs::git(&src, &["rev-parse", "HEAD^{tree}"])? == r.tree
+            && vcs::git(&src, &["status", "--porcelain", "--ignored"])?.is_empty(),
+        "incorrect or dirty CI source"
+    );
+    let source_mtimes = restore_source_mtimes(&src, &req.target)?;
+    atomic(
+        &req.target.join(SOURCE_MTIMES),
+        &serde_json::to_vec(&source_mtimes)?,
+        0o600,
+    )?;
+    isolation::prepare_wave_fetch(dir, req, require_disk)?;
+    let host_tmp = out.join("tmp");
+    fs::create_dir_all(&host_tmp)?;
+    fs::set_permissions(&host_tmp, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(req.target.join("web-cache"))?;
+
+    let jobs = affinity_jobs().unwrap_or(1);
+    let paths = SandboxPaths::canonical();
+    let mut inherited: BTreeMap<String, OsString> = std::env::vars_os()
+        .filter_map(|(k, v)| k.into_string().ok().map(|k| (k, v)))
+        .collect();
+    if layout.mode == TrustMode::User {
+        inherited.insert("LOCAL_CI_USER_MODE".into(), OsString::from("1"));
+    }
+    let mut base_env = step_env(
+        &paths,
+        r,
+        jobs,
+        &inherited,
+        req.prior.passed,
+        req.incremental,
+        &req.env,
+    );
+    base_env.insert("LOCAL_CI_PLANE".into(), OsString::from("1"));
+    base_env.insert("LOCAL_CI_DIFF_BASE".into(), OsString::from(&r.prior_sha));
+    base_env.insert("LOCAL_CI_BUILD_SHA".into(), OsString::from(&r.sha));
+    if layout.mode == TrustMode::User {
+        base_env.insert("LOCAL_CI_USER_MODE".into(), OsString::from("1"));
+    }
+
+    let mut report = None;
+    for (idx, step) in req.steps.iter().enumerate() {
+        let (program, args) = step.split_first().context("empty verification step")?;
+        crate::live::write_step_progress(
+            &out,
+            &crate::live::StepProgress {
+                job_id: req.job_id,
+                step_index: idx + 1,
+                step_total: req.steps.len(),
+                command: step.join(" "),
+                started_at_unix: crate::live::now_unix(),
+                stage: Some("plane1_wave".into()),
+            },
+        );
+        let mut cmd = isolation::wave_step_command(layout, dir, req, idx, require_disk)?;
+        cmd.envs(&base_env).arg(program).args(args);
+        if req.pnpm && program == "pnpm" {
+            cmd.arg("--store-dir")
+                .arg(&paths.pnpm)
+                .arg("--config.minimum-release-age=0");
+        }
+        if program == "cargo" && args.iter().any(|arg| arg == "--release") {
+            cmd.env("CARGO_INCREMENTAL", "0");
+        }
+        let is_verdict_step = req.verification.is_some() && idx + 1 == req.steps.len();
+        if let Some(plan) = req.verification.as_ref().filter(|_| is_verdict_step) {
+            ensure!(
+                matches!(out.join(verdict::NAME).symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                "verdict path already exists"
+            );
+            ensure!(
+                plan.verification.compiler_hash(false)? == plan.compiler_sha256,
+                "compiler changed before verification"
+            );
+            plan.environment(&mut cmd, req, &paths.out);
+        }
+        let output = cmd
+            .output()
+            .with_context(|| format!("running sandboxed wave verification step {program}"))?;
+        if let Some(plan) = req.verification.as_ref().filter(|_| is_verdict_step) {
+            let env_report = verdict::read(
+                &out,
+                Path::new(verdict::NAME),
+                rustix::process::geteuid().as_raw(),
+            )?;
+            env_report.validate(req.job_id, &req.identity, plan)?;
+            env_report.reconcile(output.status.code())?;
+            verdict::check_binary(&src, &env_report, plan, rustix::process::geteuid().as_raw())?;
+            if let Err(err) = env_report.verdict.into_result() {
+                let sigs = env_report.failing_stage_signatures().join(",");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                anyhow::bail!("verification {err} [signatures={sigs}]: {}", stderr.trim());
+            }
+            report = Some(env_report);
+        } else {
+            ensure!(
+                output.status.success(),
+                "sandboxed step {program} exited {}:\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+    ensure!(
+        vcs::rev(&src, "HEAD")? == r.sha
+            && vcs::git(&src, &["diff", "--name-only", "HEAD"])?.is_empty(),
+        "CI changed tracked files"
+    );
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1203,5 +1313,17 @@ mod tests {
                 .map(OsString::as_os_str),
             Some(std::ffi::OsStr::new("1"))
         );
+
+        let legacy_dir = concat!("SC", "CACHE_DIR");
+        let legacy_uds = concat!("SC", "CACHE_SERVER_UDS");
+        let legacy_direct = concat!("SC", "CACHE_DIRECT");
+        let mut with_legacy_cache = BTreeMap::new();
+        with_legacy_cache.insert(legacy_dir.into(), OsString::from("/var/cache/legacy"));
+        with_legacy_cache.insert(legacy_uds.into(), OsString::from("/tmp/legacy.sock"));
+        let env_clean = step_env(&paths, &rev, 4, &with_legacy_cache, true, false, &extra);
+        assert!(!env_clean.contains_key(legacy_dir));
+        assert!(!env_clean.contains_key(legacy_uds));
+        assert!(!env_clean.contains_key(legacy_direct));
+        assert!(!env_clean.contains_key("RUSTC_WRAPPER"));
     }
 }

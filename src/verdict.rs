@@ -216,6 +216,8 @@ pub struct Envelope {
     #[serde(deserialize_with = "nullable")]
     pub binary_sha256: Option<String>,
     pub verdict: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     duration_ms: u64,
     stages: Vec<Stage>,
     work_units: WorkUnits,
@@ -284,6 +286,12 @@ impl Envelope {
             ),
             Outcome::Stalled | Outcome::InfraError => {}
         }
+        ensure!(
+            self.mode
+                .as_deref()
+                .is_none_or(|m| matches!(m, "targeted" | "full")),
+            "invalid verification mode"
+        );
         ensure!(
             [&self.cli_replay_token, &self.verify_replay_token]
                 .iter()
@@ -358,6 +366,36 @@ impl Envelope {
         self.verify_replay_token
             .as_deref()
             .or(self.cli_replay_token.as_deref())
+    }
+
+    pub fn resolved_mode(&self, full_gate: bool) -> &'static str {
+        match self.mode.as_deref() {
+            Some("targeted") => "targeted",
+            Some("full") => "full",
+            _ if full_gate => "full",
+            _ if self.work_units.max_reachable_tests.is_some()
+                || self
+                    .stages
+                    .iter()
+                    .any(|s| s.cache_hits.is_some_and(|h| h > 0)) =>
+            {
+                "targeted"
+            }
+            _ => "full",
+        }
+    }
+
+    pub fn failing_stage_signatures(&self) -> Vec<String> {
+        let mut sigs = Vec::new();
+        for stage in &self.stages {
+            if stage.verdict != Outcome::Passed {
+                sigs.push(format!("stage:{}:{:?}", stage.name, stage.verdict));
+            }
+        }
+        if sigs.is_empty() && self.verdict != Outcome::Passed {
+            sigs.push(format!("verdict:{:?}", self.verdict));
+        }
+        sigs
     }
 }
 

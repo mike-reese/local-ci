@@ -13,6 +13,9 @@ use crate::receipt::{
 };
 use crate::{gc, runner, vcs, verdict};
 use anyhow::{ensure, Context, Result};
+pub use planes::{
+    plane2_slice_argv, run_plane2_in_release_slice, MonotoneRepairTracker, RepairProgress,
+};
 pub use preparation::{Attempt, Prepare};
 use preparation::{Disposition, Preparation};
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -736,6 +739,8 @@ impl Engine {
             events,
         };
         engine.reconcile()?;
+        let _ = crate::wt::sweep_stale_ephemerals(&engine.registry, None, false);
+        let _ = engine.reconcile_publishing_waves();
         if engine.owner.is_some() {
             for repo in engine.registry.repos.keys() {
                 gc::recover(&gc::root(&engine.data, repo))?;
@@ -1084,25 +1089,27 @@ impl Engine {
         }
         if signed.payload.verdict == Verdict::Passed {
             if let Some(publish) = &repo.publish {
-                let sealed = self
-                    .data
-                    .join("jobs")
-                    .join(job.job_id.to_string())
-                    .join("sealed");
-                for name in &publish.required_files {
-                    let meta = sealed.join(name).symlink_metadata()?;
-                    ensure!(
-                        meta.is_file()
-                            && meta.mode() & 0o222 == 0
-                            && meta.uid() == rustix::process::geteuid().as_raw(),
-                        "unsealed publish file"
-                    );
-                }
-                for dir_name in &publish.dirs {
-                    ensure!(
-                        sealed.join(dir_name).symlink_metadata()?.is_dir(),
-                        "missing sealed directory {dir_name}"
-                    );
+                if !publish.dirs.is_empty() || !publish.required_files.is_empty() {
+                    let sealed = self
+                        .data
+                        .join("jobs")
+                        .join(job.job_id.to_string())
+                        .join("sealed");
+                    for name in &publish.required_files {
+                        let meta = sealed.join(name).symlink_metadata()?;
+                        ensure!(
+                            meta.is_file()
+                                && meta.mode() & 0o222 == 0
+                                && meta.uid() == rustix::process::geteuid().as_raw(),
+                            "unsealed publish file"
+                        );
+                    }
+                    for dir_name in &publish.dirs {
+                        ensure!(
+                            sealed.join(dir_name).symlink_metadata()?.is_dir(),
+                            "missing sealed directory {dir_name}"
+                        );
+                    }
                 }
             }
         }
@@ -1625,7 +1632,9 @@ impl Engine {
                 }
             }
             if let Some(publish) = &repo.publish {
-                crate::deploy::seal(&dir, self.builder, publish)?;
+                if !publish.dirs.is_empty() || !publish.required_files.is_empty() {
+                    crate::deploy::seal(&dir, self.builder, publish)?;
+                }
             }
             Ok(None)
         });
@@ -1675,6 +1684,7 @@ impl Engine {
             .is_ok_and(|repo| repo.requires_sealed_artifacts(r.scope));
         let (diff_id, _) = self.resolve_diff_context(&r.repo, &r.sha);
         let provenance = self.read_commit_provenance(&r.repo, &r.sha);
+        let full_gate = r.scope == Scope::Landed && !job.prior(self).passed;
         self.mutate(|ledger| {
             let record = &mut ledger.jobs[(job.job_id - 1) as usize];
             if record.state == State::Superseded {
@@ -1710,6 +1720,13 @@ impl Engine {
                 );
             }
             let now_ms = crate::config::now_ms();
+            let mode_str = match report.as_ref() {
+                Some(gate) => gate.resolved_mode(full_gate),
+                None => match r.scope {
+                    Scope::Landed => "full",
+                    Scope::Review => "review",
+                },
+            };
             let verdict_blob_sha256 = report.as_ref().and_then(|g| g.blob_sha256().ok());
             let plane1_stage_summary_json = report
                 .as_ref()
@@ -1744,10 +1761,6 @@ impl Engine {
                 State::Failed
             };
             let receipt_sha256 = digest(&proof_bytes);
-            let mode_str = match r.scope {
-                Scope::Landed => "landed",
-                Scope::Review => "review",
-            };
             let verdict_str = match verdict {
                 Verdict::Passed => "passed",
                 Verdict::Failed => "failed",
@@ -1806,19 +1819,87 @@ impl Engine {
 
     pub fn breaker_trip(&self, args: &crate::land::BreakerTripArgs) -> Result<Value> {
         let (name, _) = self.registry.resolve(&args.repo)?;
-        crate::land::trip_breaker(
+        let out = crate::land::trip_breaker(
             &self.store,
             Some(&self.events),
             name,
             &args.culprit_sha,
             &args.footprint,
             &args.reason,
-        )
+        )?;
+        let _ = self.emit_alert(name, "release_breaker_tripped", &out["breaker"]);
+        Ok(out)
     }
 
     pub fn breaker_list(&self, repo: Option<&str>, active_only: bool) -> Result<Value> {
         let ro = self.store.open_readonly()?;
         crate::land::list_breakers_ro(Some(&ro), repo, active_only)
+    }
+
+    pub fn release_status(&self, args: &crate::land::ReleaseStatusArgs) -> Result<Value> {
+        let resolved_repo = match &args.repo {
+            Some(raw) => Some(self.registry.resolve(raw)?.0.to_owned()),
+            None => None,
+        };
+        let ro = self.store.open_readonly()?;
+        crate::land::release_status_ro(
+            Some(&ro),
+            resolved_repo.as_deref(),
+            args.release_id.as_deref(),
+        )
+    }
+
+    pub fn release_cancel(&self, args: &crate::land::ReleaseCancelArgs) -> Result<Value> {
+        let mut resolved = args.clone();
+        if let Some(raw) = &args.repo {
+            resolved.repo = Some(self.registry.resolve(raw)?.0.to_owned());
+        }
+        crate::land::release_cancel(&self.store, Some(&self.events), &resolved)
+    }
+
+    pub fn release_rollback(&self, args: &crate::land::ReleaseRollbackArgs) -> Result<Value> {
+        let mut resolved = args.clone();
+        if let Some(raw) = &args.repo {
+            resolved.repo = Some(self.registry.resolve(raw)?.0.to_owned());
+        }
+        crate::land::release_rollback(&self.store, Some(&self.events), &self.registry, &resolved)
+    }
+
+    pub(crate) fn dispatch_alert_cmd(&self, repo_name: &str, event_kind: &str, payload: &Value) {
+        let Ok(repo_cfg) = self.registry.repo(repo_name) else {
+            return;
+        };
+        let alert_cmd = self.registry.effective_alert_cmd(repo_cfg);
+        if alert_cmd.is_empty() {
+            return;
+        }
+        let payload_str = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_owned());
+        if let Err(err) = crate::config::run_declarative_hook(
+            "alert_cmd",
+            alert_cmd,
+            &repo_cfg.path,
+            &[
+                ("LOCAL_CI_REPO", repo_name.to_owned()),
+                ("LOCAL_CI_ALERT_KIND", event_kind.to_owned()),
+                ("LOCAL_CI_ALERT_PAYLOAD", payload_str),
+            ],
+        ) {
+            eprintln!("local-ci alert_cmd warning ({event_kind}): {err:#}");
+        }
+    }
+
+    pub(crate) fn emit_alert(
+        &self,
+        repo_name: &str,
+        event_kind: &str,
+        payload: &Value,
+    ) -> Result<u64> {
+        let seq = self
+            .store
+            .emit_event(repo_name, event_kind, payload, false)?;
+        self.events.publish(seq);
+        self.dispatch_alert_cmd(repo_name, event_kind, payload);
+        Ok(seq)
     }
 
     pub fn public_key(&self) -> &[u8] {
@@ -1936,6 +2017,24 @@ impl Engine {
                 continue;
             }
 
+            let ro = self.store.open_readonly()?;
+            if ro.has_publishing_intent_for_sha(&name, &tip)? {
+                results.push(json!({
+                    "repo": name,
+                    "tip": tip,
+                    "status": "publishing_in_flight",
+                }));
+                continue;
+            }
+            if ro.has_landed_wave_for_sha(&name, &tip)? {
+                results.push(json!({
+                    "repo": name,
+                    "tip": tip,
+                    "status": "verified",
+                }));
+                continue;
+            }
+
             let (already_landed, prior_landing_tip) = {
                 let ledger = self.ledger.lock().unwrap();
                 let mut repo_landings = ledger.landings.iter().filter(|l| l.repo == name);
@@ -1967,6 +2066,18 @@ impl Engine {
                 }));
                 continue;
             }
+
+            // Suppress duplicate unsigned_main_advance outbox noise when the same (repo, tip)
+            // was already reported (e.g., discontinuous history / root commit).
+            if ro.has_unsigned_main_event_for_sha(&name, &tip)? {
+                results.push(json!({
+                    "repo": name,
+                    "tip": tip,
+                    "status": "unsigned_already_reported",
+                }));
+                continue;
+            }
+            drop(ro);
 
             unsigned_detected += 1;
             let (before_opt, pub_mode) = match prior_landing_tip {
@@ -2036,13 +2147,15 @@ impl Engine {
             caller_pid,
             caller_uid,
         };
-        crate::break_glass::execute_desktop_break_glass(
+        let out = crate::break_glass::execute_desktop_break_glass(
             &self.store,
             Some(&self.events),
             &self.key,
             authorizer,
             &req,
-        )
+        )?;
+        self.dispatch_alert_cmd(name, "break_glass_executed", &out);
+        Ok(out)
     }
 
     pub fn break_glass_challenge(
@@ -2075,7 +2188,7 @@ impl Engine {
             self.trust_mode.expected_uid(),
         )?;
         let verifier = crate::break_glass::Fido2WebAuthnVerifier;
-        crate::break_glass::execute_webauthn_verify(
+        let out = crate::break_glass::execute_webauthn_verify(
             &self.store,
             Some(&self.events),
             &self.key,
@@ -2086,7 +2199,11 @@ impl Engine {
                 assertion,
                 now_secs: crate::config::now(),
             },
-        )
+        )?;
+        if let Some(repo_name) = out["repo"].as_str() {
+            self.dispatch_alert_cmd(repo_name, "break_glass_executed", &out);
+        }
+        Ok(out)
     }
 
     pub fn break_glass_list(

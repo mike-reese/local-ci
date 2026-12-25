@@ -85,12 +85,18 @@ fn make_registry(name: &str, repo_path: PathBuf, plane2: bool) -> Registry {
             on_landed: vec![],
             on_deployed: vec![],
             merge: None,
+            integrator_cmd: vec![],
+            repair_cmd: vec![],
+            alert_cmd: vec![],
         },
     );
     Registry {
         source_root: None,
         owner_user: None,
         builder_user: None,
+        integrator_cmd: vec![],
+        repair_cmd: vec![],
+        alert_cmd: vec![],
         repos,
     }
 }
@@ -1420,7 +1426,7 @@ fn plane2_coalesces_multiple_landed_waves_into_one_live_release_with_spans() {
                     deploy_log.display()
                 ),
             ],
-            env_file: None,
+            ..PublishConfig::default()
         });
     }
     let engine = make_test_engine(&dir.path().join("data"), &dir.path().join("etc"), reg);
@@ -1556,7 +1562,7 @@ fn plane2_consecutive_adapter_failures_revert_and_trip_release_breaker() {
             "-c".into(),
             "echo 'deploy healthcheck failed' >&2; exit 1".into(),
         ],
-        env_file: None,
+        ..PublishConfig::default()
     });
     let engine = make_test_engine(&dir.path().join("data"), &dir.path().join("etc"), reg);
 

@@ -16,7 +16,7 @@ pub mod receipt;
 mod runner;
 pub mod store;
 pub mod vcs;
-mod verdict;
+pub mod verdict;
 pub mod wt;
 
 use anyhow::{ensure, Context, Result};
@@ -157,6 +157,8 @@ enum Action {
     RegisterRepo(Register),
     /// Plane 1 conveyor-belt landing queue and ReleaseBreaker controls
     Land(land::Land),
+    /// Plane 2 release lifecycle controls (status, cancel, rollback)
+    Release(land::ReleaseCmd),
     /// Manage isolated worktrees and paired NVMe build-target leases
     Wt(wt::Wt),
     /// Export canonical SQL view and state-machine contract artifacts
@@ -512,6 +514,9 @@ fn register_in(path: &Path, opts: Register, source_root: &Path) -> Result<Value>
         on_landed: vec![],
         on_deployed: vec![],
         merge: None,
+        integrator_cmd: vec![],
+        repair_cmd: vec![],
+        alert_cmd: vec![],
     };
     if let Some(existing) = cfg.repos.get(&name) {
         ensure!(
@@ -834,6 +839,49 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
                 land::LandAction::PruneRing => {
                     let st = store::Store::open(&db_file)?;
                     serde_json::to_value(st.prune_ring_30d(config::now_ms())?)?
+                }
+            }
+        }
+        Action::Release(cmd) => {
+            let data_dir = RuntimeLayout::resolve()?.data;
+            let db_file = store::db_path(&data_dir);
+            match cmd.action {
+                land::ReleaseAction::Status(mut args) => {
+                    if let Some(raw) = &args.repo {
+                        args.repo = Some(cfg.resolve(raw)?.0.to_owned());
+                    }
+                    if client.is_reachable() {
+                        client.call(Message::ReleaseStatus(args))?
+                    } else {
+                        let ro = store::StoreReadOnly::open_if_exists(&db_file)?;
+                        land::release_status_ro(
+                            ro.as_ref(),
+                            args.repo.as_deref(),
+                            args.release_id.as_deref(),
+                        )?
+                    }
+                }
+                land::ReleaseAction::Cancel(mut args) => {
+                    if let Some(raw) = &args.repo {
+                        args.repo = Some(cfg.resolve(raw)?.0.to_owned());
+                    }
+                    if client.is_reachable() {
+                        client.call(Message::ReleaseCancel(args))?
+                    } else {
+                        let st = store::Store::open(&db_file)?;
+                        land::release_cancel(&st, None, &args)?
+                    }
+                }
+                land::ReleaseAction::Rollback(mut args) => {
+                    if let Some(raw) = &args.repo {
+                        args.repo = Some(cfg.resolve(raw)?.0.to_owned());
+                    }
+                    if client.is_reachable() {
+                        client.call(Message::ReleaseRollback(args))?
+                    } else {
+                        let st = store::Store::open(&db_file)?;
+                        land::release_rollback(&st, None, &cfg, &args)?
+                    }
                 }
             }
         }

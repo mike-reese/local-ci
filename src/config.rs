@@ -112,6 +112,12 @@ pub struct Registry {
     pub owner_user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrator_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alert_cmd: Vec<String>,
     pub repos: BTreeMap<String, Repo>,
 }
 
@@ -192,9 +198,10 @@ pub struct ArtifactSpec {
     pub rules: DeployRules,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dirs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_files: Vec<String>,
@@ -202,8 +209,26 @@ pub struct PublishConfig {
     pub preview_cmd: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub production_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rehearse_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diff_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_cmd: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_file: Option<PathBuf>,
+}
+
+impl PublishConfig {
+    pub fn has_stage_commands(&self) -> bool {
+        !self.build_cmd.is_empty()
+            || !self.rehearse_cmd.is_empty()
+            || !self.diff_cmd.is_empty()
+            || !self.production_cmd.is_empty()
+            || !self.release_cmd.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -387,6 +412,12 @@ pub struct Repo {
     pub on_deployed: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<MergeConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub integrator_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair_cmd: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alert_cmd: Vec<String>,
 }
 
 impl Repo {
@@ -550,6 +581,19 @@ impl Registry {
         if let Some(root) = &self.source_root {
             ensure!(root.is_absolute(), "source_root must be an absolute path");
         }
+        for (hook_name, argv) in [
+            ("integrator_cmd", &self.integrator_cmd),
+            ("repair_cmd", &self.repair_cmd),
+            ("alert_cmd", &self.alert_cmd),
+        ] {
+            if !argv.is_empty() {
+                ensure!(
+                    argv.first().is_some_and(|s| !s.is_empty())
+                        && argv.iter().all(|a| !a.contains('\0')),
+                    "invalid global {hook_name}"
+                );
+            }
+        }
         for (name, repo) in &self.repos {
             slug(name)?;
             ensure!(
@@ -604,14 +648,30 @@ impl Registry {
             }
             if let Some(publish) = &repo.publish {
                 ensure!(
-                    !publish.dirs.is_empty(),
-                    "publish requires at least one dir"
+                    !publish.dirs.is_empty() || publish.has_stage_commands(),
+                    "publish requires at least one dir or release stage command"
                 );
                 for dir in &publish.dirs {
                     safe_rel_path(dir)?;
                 }
                 for file in &publish.required_files {
                     safe_rel_path(file)?;
+                }
+                for (cmd_name, argv) in [
+                    ("preview_cmd", &publish.preview_cmd),
+                    ("production_cmd", &publish.production_cmd),
+                    ("build_cmd", &publish.build_cmd),
+                    ("rehearse_cmd", &publish.rehearse_cmd),
+                    ("diff_cmd", &publish.diff_cmd),
+                    ("release_cmd", &publish.release_cmd),
+                ] {
+                    if !argv.is_empty() {
+                        ensure!(
+                            argv.first().is_some_and(|s| !s.is_empty())
+                                && argv.iter().all(|a| !a.contains('\0')),
+                            "invalid publish.{cmd_name} for {name}"
+                        );
+                    }
                 }
             }
             if let Some(merge) = &repo.merge {
@@ -621,6 +681,9 @@ impl Registry {
                 ("on_worktree_create", &repo.on_worktree_create),
                 ("on_landed", &repo.on_landed),
                 ("on_deployed", &repo.on_deployed),
+                ("integrator_cmd", &repo.integrator_cmd),
+                ("repair_cmd", &repo.repair_cmd),
+                ("alert_cmd", &repo.alert_cmd),
             ] {
                 if !argv.is_empty() {
                     ensure!(
@@ -638,6 +701,30 @@ impl Registry {
         self.repos
             .get(name)
             .with_context(|| format!("{name} is not registered"))
+    }
+
+    pub fn effective_integrator_cmd<'a>(&'a self, repo: &'a Repo) -> &'a [String] {
+        if !repo.integrator_cmd.is_empty() {
+            &repo.integrator_cmd
+        } else {
+            &self.integrator_cmd
+        }
+    }
+
+    pub fn effective_repair_cmd<'a>(&'a self, repo: &'a Repo) -> &'a [String] {
+        if !repo.repair_cmd.is_empty() {
+            &repo.repair_cmd
+        } else {
+            &self.repair_cmd
+        }
+    }
+
+    pub fn effective_alert_cmd<'a>(&'a self, repo: &'a Repo) -> &'a [String] {
+        if !repo.alert_cmd.is_empty() {
+            &repo.alert_cmd
+        } else {
+            &self.alert_cmd
+        }
     }
 
     pub fn resolve(&self, raw: &str) -> Result<(&str, &Repo)> {

@@ -79,12 +79,18 @@ fn make_registry(name: &str, repo_path: PathBuf) -> Registry {
             on_landed: vec![],
             on_deployed: vec![],
             merge: None,
+            integrator_cmd: vec![],
+            repair_cmd: vec![],
+            alert_cmd: vec![],
         },
     );
     Registry {
         source_root: None,
         owner_user: None,
         builder_user: None,
+        integrator_cmd: vec![],
+        repair_cmd: vec![],
+        alert_cmd: vec![],
         repos,
     }
 }

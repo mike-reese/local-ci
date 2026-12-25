@@ -9,7 +9,7 @@
         (bisimilar to N independent repos), 2 sequential landed commits,
         1 concurrent review slot, 1 retry on failed landed tip.
      2. mode = "sandbox": isolated bwrap worker boundary, canonical /tmp/ci
-        src/out/target mounts, canonicalized SCCACHE_SERVER_UDS, read-only
+        src/out/target mounts, canonicalized TMPDIR, read-only
         immutable dependency binds without bulk copy, writable per-job pnpm
         index.db isolation, persistent target cargo-registry-src, and peer
         target hiding (runner.rs). Bound: 2 sequential jobs, 2 target keys.
@@ -81,7 +81,7 @@ EmptySandbox ==
      mountSrc |-> "none",
      mountCargoHome |-> "none",
      mountTarget |-> "none",
-     envSccacheUds |-> "none",
+     envTmpDir |-> "none",
      depMode |-> "none",
      exposedCreds |-> FALSE,
      acceptedSymlink |-> FALSE,
@@ -303,7 +303,7 @@ SbMountAndStart(targetKey) ==
            srcPath == IF Broken = "V-06a" THEN (IF jid = 1 THEN "job1_src" ELSE "job2_src") ELSE "canonical_src"
            cargoHome == IF Broken = "V-06a" THEN (IF jid = 1 THEN "job1_cargo" ELSE "job2_cargo") ELSE "canonical_cargo"
            targetPath == IF Broken = "V-06c" THEN targetKey ELSE "canonical_target"
-           sccacheUds == IF Broken = "V-06b" THEN (IF jid = 1 THEN "job1_uds" ELSE "job2_uds") ELSE "canonical_uds"
+           tmpDir == IF Broken = "V-06b" THEN (IF jid = 1 THEN "job1_tmp" ELSE "job2_tmp") ELSE "canonical_tmp"
            depMountMode ==
                IF Broken = "V-07a" THEN "rw_bind"
                ELSE IF Broken = "V-07b" THEN "bulk_copy"
@@ -319,7 +319,7 @@ SbMountAndStart(targetKey) ==
             !.mountSrc = srcPath,
             !.mountCargoHome = cargoHome,
             !.mountTarget = targetPath,
-            !.envSccacheUds = sccacheUds,
+            !.envTmpDir = tmpDir,
             !.depMode = depMountMode,
             !.exposedCreds = credsExposed,
             !.acceptedSymlink = symlinkAccepted,
@@ -328,12 +328,12 @@ SbMountAndStart(targetKey) ==
     /\ UNCHANGED <<mode, lc>>
 
 (* Worker runs inside bwrap: attempts dependency write, builds Cargo crate,
-   computes cache key from <<mountSrc, mountCargoHome, mountTarget, envSccacheUds>>,
+   computes cache key from <<mountSrc, mountCargoHome, mountTarget, envTmpDir>>,
    and exits. *)
 SbExecuteAndExit ==
     /\ mode = "sandbox"
     /\ sb.mounted
-    /\ LET cacheKey == <<sb.mountSrc, sb.mountCargoHome, sb.mountTarget, sb.envSccacheUds>>
+    /\ LET cacheKey == <<sb.mountSrc, sb.mountCargoHome, sb.mountTarget, sb.envTmpDir>>
            sharedMutated == sb.depMode = "rw_bind"
            dbSeedMutated == sb.depMode = "rw_bind"
            skippedUnpack == (sb.activeJob = 2) /\ sb.registrySrcUnpacked /\ sb.registrySrcPersisted
@@ -672,7 +672,7 @@ V06_CanonicalSandboxCacheInvariance ==
             /\ sb.mountSrc = "canonical_src"
             /\ sb.mountCargoHome = "canonical_cargo"
             /\ sb.mountTarget = "canonical_target"
-            /\ sb.envSccacheUds = "canonical_uds")
+            /\ sb.envTmpDir = "canonical_tmp")
         /\ ((sb.firstCacheKey # EmptyKey /\ sb.secondCacheKey # EmptyKey)
             => sb.firstCacheKey = sb.secondCacheKey)
 

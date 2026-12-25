@@ -109,6 +109,48 @@ pub struct BreakerListArgs {
     pub all: bool,
 }
 
+#[derive(Args)]
+pub struct ReleaseCmd {
+    #[command(subcommand)]
+    pub action: ReleaseAction,
+}
+
+#[derive(Subcommand)]
+pub enum ReleaseAction {
+    /// Inspect Plane 2 releases (read-only, zero DB/event writes)
+    Status(ReleaseStatusArgs),
+    /// Cancel an in-flight Plane 2 release
+    Cancel(ReleaseCancelArgs),
+    /// Roll back a live Plane 2 release to its deployed_from_sha
+    Rollback(ReleaseRollbackArgs),
+}
+
+#[derive(Args, Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseStatusArgs {
+    #[arg(long)]
+    pub repo: Option<String>,
+    #[arg(long)]
+    pub release_id: Option<String>,
+}
+
+#[derive(Args, Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseCancelArgs {
+    #[arg(long)]
+    pub repo: Option<String>,
+    #[arg(long)]
+    pub release_id: String,
+    #[arg(long, default_value = "cancelled by operator")]
+    pub reason: String,
+}
+
+#[derive(Args, Clone, Debug, Serialize, Deserialize)]
+pub struct ReleaseRollbackArgs {
+    #[arg(long)]
+    pub repo: Option<String>,
+    #[arg(long)]
+    pub release_id: Option<String>,
+}
+
 fn resolve_worktree_path(raw: &str, name: &str, repo: &Repo) -> Result<PathBuf> {
     if raw == name {
         repo.path
@@ -485,5 +527,223 @@ pub fn advance_release(
         "release": row,
         "cleared_breakers": cleared_breakers,
         "event_seq": seq,
+    }))
+}
+
+/// Strictly read-only Plane 2 release status query (zero DB/event writes).
+pub fn release_status_ro(
+    ro: Option<&StoreReadOnly>,
+    repo: Option<&str>,
+    release_id: Option<&str>,
+) -> Result<Value> {
+    let Some(ro) = ro else {
+        return Ok(json!({
+            "ok": true,
+            "repo": repo,
+            "release_id": release_id,
+            "releases": [],
+            "latest_live": null,
+            "breakers": [],
+        }));
+    };
+    let releases = if let Some(id) = release_id {
+        ro.get_release(id)?.into_iter().collect()
+    } else {
+        ro.list_releases(repo)?
+    };
+    let latest_live = match repo {
+        Some(r) => ro.latest_live_release(r)?,
+        None => releases
+            .iter()
+            .find(|r| r.stage == Plane2State::Live)
+            .cloned(),
+    };
+    let breakers = ro.list_breakers(repo, true)?;
+    Ok(json!({
+        "ok": true,
+        "repo": repo,
+        "release_id": release_id,
+        "releases": releases,
+        "latest_live": latest_live,
+        "breakers": breakers,
+    }))
+}
+
+pub fn release_cancel(
+    store: &Store,
+    bus: Option<&EventBus>,
+    args: &ReleaseCancelArgs,
+) -> Result<Value> {
+    let ro = store.open_readonly()?;
+    let rel = ro
+        .get_release(&args.release_id)?
+        .with_context(|| format!("unknown release {}", args.release_id))?;
+    if let Some(expected_repo) = &args.repo {
+        ensure!(
+            &rel.repo == expected_repo,
+            "release {} belongs to repo {}, not {}",
+            rel.release_id,
+            rel.repo,
+            expected_repo
+        );
+    }
+    ensure!(
+        !rel.stage.is_terminal(),
+        "release {} is already terminal ({})",
+        rel.release_id,
+        rel.stage.as_str()
+    );
+    drop(ro);
+    let (updated, _, seq) =
+        store.transition_release(&args.release_id, Plane2State::Failed, false, &[])?;
+    let cancel_seq = store.emit_event(
+        &updated.repo,
+        "release.cancelled",
+        &json!({
+            "release_id": updated.release_id,
+            "target_sha": updated.target_sha,
+            "reason": args.reason,
+        }),
+        false,
+    )?;
+    if let Some(bus) = bus {
+        bus.publish(seq.max(cancel_seq));
+    }
+    Ok(json!({
+        "ok": true,
+        "release": updated,
+        "reason": args.reason,
+        "event_seq": cancel_seq,
+    }))
+}
+
+pub fn release_rollback(
+    store: &Store,
+    bus: Option<&EventBus>,
+    registry: &Registry,
+    args: &ReleaseRollbackArgs,
+) -> Result<Value> {
+    let ro = store.open_readonly()?;
+    let target_release = if let Some(id) = &args.release_id {
+        ro.get_release(id)?
+            .with_context(|| format!("unknown release {id}"))?
+    } else {
+        let repo = args
+            .repo
+            .as_deref()
+            .context("release rollback requires --release-id or --repo")?;
+        ro.latest_live_release(repo)?
+            .with_context(|| format!("no live release found for repo {repo}"))?
+    };
+    if let Some(expected_repo) = &args.repo {
+        ensure!(
+            &target_release.repo == expected_repo,
+            "release {} belongs to repo {}, not {}",
+            target_release.release_id,
+            target_release.repo,
+            expected_repo
+        );
+    }
+    ensure!(
+        target_release.stage == Plane2State::Live,
+        "release {} is in stage {}, expected live",
+        target_release.release_id,
+        target_release.stage.as_str()
+    );
+    let rollback_to = target_release.deployed_from_sha.clone().with_context(|| {
+        format!(
+            "release {} has no deployed_from_sha to roll back to",
+            target_release.release_id
+        )
+    })?;
+    drop(ro);
+
+    let repo_cfg = registry.repo(&target_release.repo)?;
+    if let Some(publish) = &repo_cfg.publish {
+        let env = vec![
+            ("LOCAL_CI_REPO", target_release.repo.clone()),
+            ("LOCAL_CI_RELEASE_ID", target_release.release_id.clone()),
+            ("LOCAL_CI_TARGET_SHA", rollback_to.clone()),
+            ("LOCAL_CI_SHA", rollback_to.clone()),
+            ("LOCAL_CI_FROM_SHA", target_release.target_sha.clone()),
+            ("LOCAL_CI_STAGE", "rollback".to_owned()),
+            ("LOCAL_CI_ROLLBACK", "1".to_owned()),
+            ("LOCAL_CI_PLANE", "2".to_owned()),
+        ];
+        if !publish.release_cmd.is_empty() {
+            let sealed_dir = repo_cfg.path.to_string_lossy();
+            let mut argv: Vec<String> = publish
+                .release_cmd
+                .iter()
+                .map(|arg| {
+                    arg.replace("{sealed_dir}", &sealed_dir)
+                        .replace("{sha}", &rollback_to)
+                        .replace("{target_sha}", &rollback_to)
+                        .replace("{from_sha}", &target_release.target_sha)
+                        .replace("{release_id}", &target_release.release_id)
+                        .replace("{stage}", "rollback")
+                })
+                .collect();
+            argv.extend([
+                "--stage".to_owned(),
+                "rollback".to_owned(),
+                "--target".to_owned(),
+                rollback_to.clone(),
+                "--from".to_owned(),
+                target_release.target_sha.clone(),
+                "--release-id".to_owned(),
+                target_release.release_id.clone(),
+            ]);
+            crate::engine::run_plane2_in_release_slice(
+                "publish.release_cmd(rollback)",
+                &argv,
+                &repo_cfg.path,
+                &env,
+            )?;
+        } else if !publish.production_cmd.is_empty() {
+            let sealed_dir = repo_cfg.path.to_string_lossy();
+            let argv: Vec<String> = publish
+                .production_cmd
+                .iter()
+                .map(|arg| {
+                    arg.replace("{sealed_dir}", &sealed_dir)
+                        .replace("{sha}", &rollback_to)
+                        .replace("{release_id}", &target_release.release_id)
+                })
+                .collect();
+            crate::engine::run_plane2_in_release_slice(
+                "publish.production_cmd(rollback)",
+                &argv,
+                &repo_cfg.path,
+                &env,
+            )?;
+        }
+    }
+
+    let (updated, _, seq) = store.transition_release(
+        &target_release.release_id,
+        Plane2State::Reverted,
+        false,
+        &[],
+    )?;
+    let rb_seq = store.emit_event(
+        &updated.repo,
+        "release.rollback",
+        &json!({
+            "release_id": updated.release_id,
+            "rolled_back_from": target_release.target_sha,
+            "rolled_back_to": rollback_to,
+        }),
+        false,
+    )?;
+    if let Some(bus) = bus {
+        bus.publish(seq.max(rb_seq));
+    }
+    Ok(json!({
+        "ok": true,
+        "release": updated,
+        "rolled_back_from": target_release.target_sha,
+        "rolled_back_to": rollback_to,
+        "event_seq": rb_seq,
     }))
 }

@@ -63,7 +63,7 @@ pub fn publish_command(
         .collect())
 }
 
-fn load_env_file(path: &Path) -> Result<BTreeMap<String, String>> {
+pub(crate) fn load_env_file(path: &Path) -> Result<BTreeMap<String, String>> {
     let mut file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -100,8 +100,12 @@ pub fn copy_tree(src: &Path, dest: &Path, owner: u32) -> Result<()> {
         src.display()
     );
     fs::create_dir_all(dest)?;
+    let git_dir = src.join(".git");
     for entry in walkdir::WalkDir::new(src).min_depth(1).follow_links(false) {
         let entry = entry?;
+        if entry.path() == git_dir || entry.path().starts_with(&git_dir) {
+            continue;
+        }
         let target = dest.join(entry.path().strip_prefix(src)?);
         if entry.file_type().is_dir() {
             fs::create_dir(&target)?;

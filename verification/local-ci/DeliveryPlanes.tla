@@ -1,6 +1,6 @@
 ------------------------- MODULE DeliveryPlanes -------------------------
-(* Formal state machine of ADR-06 & ADR-07 delivery planes (V-17..V-21).
-   Tagged-sum mode splits three orthogonal planes without Cartesian blowup:
+(* Formal state machine of ADR-06, ADR-07 & ADR-08 delivery planes (V-17..V-23).
+   Tagged-sum mode splits four orthogonal planes without Cartesian blowup:
      1. mode = "conveyor": Plane 1 conveyor-belt auto-supersede on same
         (task, branch), cancel worktree preservation, and safe terminal-lineage
         worktree GC (src/land.rs, src/wt.rs, src/store.rs).
@@ -8,7 +8,10 @@
         release lifecycle clearing the breaker ONLY on `live`.
      3. mode = "zero_amp": ADR-07 zero-amplification read isolation proving
         read-only status/list/subscribe queries emit zero DB rows/events and
-        maintain a strict 1:1 edge-to-event ratio. *)
+        maintain a strict 1:1 edge-to-event ratio.
+     4. mode = "handshake": Plane 1 WAL `publishing` intent persistence,
+        `--force-with-lease` CAS push, and idempotent startup crash-recovery
+        comparing `origin/main` vs `(base, candidate)` (src/engine/planes.rs). *)
 EXTENDS Naturals
 
 CONSTANT Broken
@@ -59,8 +62,21 @@ EmptyZeroAmp ==
      readCount |-> 0,
      readWrites |-> 0]
 
-VARIABLES mode, cv, br, za
-vars == <<mode, cv, br, za>>
+EmptyHandshake ==
+    [walState |-> "none",
+     walBase |-> 0,
+     walCandidate |-> 0,
+     remoteMain |-> 0,
+     localMain |-> 0,
+     receiptRecorded |-> FALSE,
+     crashed |-> FALSE,
+     reconciled |-> FALSE,
+     advancedWithoutWal |-> FALSE,
+     casViolated |-> FALSE,
+     splitBrainFinal |-> FALSE]
+
+VARIABLES mode, cv, br, za, hs
+vars == <<mode, cv, br, za, hs>>
 
 (* =====================================================================
    MODE 1: CONVEYOR BELT & SAFE WORKTREE REAPING (V-17, V-18, V-19)
@@ -74,7 +90,7 @@ CvSubmitFirst(isP2) ==
         !.s1 = "queued",
         !.isPlane2 = isP2,
         !.deployState = IF isP2 THEN "pending" ELSE "not_applicable"]
-    /\ UNCHANGED <<mode, br, za>>
+    /\ UNCHANGED <<mode, br, za, hs>>
 
 CvSubmitSecondSameTaskBranch ==
     /\ mode = "conveyor"
@@ -83,7 +99,7 @@ CvSubmitSecondSameTaskBranch ==
     /\ IF Broken = "V-17a"
        THEN cv' = [cv EXCEPT !.s2 = "queued", !.s2Supersedes = 0]
        ELSE cv' = [cv EXCEPT !.s1 = "superseded", !.s2 = "queued", !.s2Supersedes = 1]
-    /\ UNCHANGED <<mode, br, za>>
+    /\ UNCHANGED <<mode, br, za, hs>>
 
 CvCancelActive ==
     /\ mode = "conveyor"
@@ -91,7 +107,7 @@ CvCancelActive ==
     /\ IF cv.s2 = "queued"
        THEN cv' = [cv EXCEPT !.s2 = "cancelled", !.leaseCancelled = TRUE]
        ELSE cv' = [cv EXCEPT !.s1 = "cancelled", !.leaseCancelled = TRUE]
-    /\ UNCHANGED <<mode, br, za>>
+    /\ UNCHANGED <<mode, br, za, hs>>
 
 CvAdvanceActive ==
     /\ mode = "conveyor"
@@ -113,7 +129,7 @@ CvAdvanceActive ==
                     !.s1 = nxt,
                     !.terminalShaSet = (nxt = "landed"),
                     !.headMatchesTerminal = (nxt = "landed")]
-    /\ UNCHANGED <<mode, br, za>>
+    /\ UNCHANGED <<mode, br, za, hs>>
 
 CvDeployLive ==
     /\ mode = "conveyor"
@@ -121,7 +137,7 @@ CvDeployLive ==
     /\ (cv.s1 = "landed" \/ cv.s2 = "landed")
     /\ cv.deployState = "pending"
     /\ cv' = [cv EXCEPT !.deployState = "live"]
-    /\ UNCHANGED <<mode, br, za>>
+    /\ UNCHANGED <<mode, br, za, hs>>
 
 CvSetWorktreeCondition(d, h, headOk) ==
     /\ mode = "conveyor"
@@ -135,7 +151,7 @@ CvSetWorktreeCondition(d, h, headOk) ==
         !.cwdHeld = h,
         !.headMatchesTerminal = headOk,
         !.leaseState = IF d THEN "retained_dirty" ELSE cv.leaseState]
-    /\ UNCHANGED <<mode, br, za>>
+    /\ UNCHANGED <<mode, br, za, hs>>
 
 CvWtGcReap ==
     /\ mode = "conveyor"
@@ -152,7 +168,7 @@ CvWtGcReap ==
                 !.worktreePresent = FALSE,
                 !.reapedWhileCancelled = ~safeCancel,
                 !.reapedUnsafely = safeCancel /\ ~(safeLineage /\ safeEnv)]
-    /\ UNCHANGED <<mode, br, za>>
+    /\ UNCHANGED <<mode, br, za, hs>>
 
 (* =====================================================================
    MODE 2: RELEASE BREAKER FENCING & LIVE-ONLY CLEARING (V-20)
@@ -163,7 +179,7 @@ BrTrip ==
     /\ ~br.breakerActive
     /\ br.releaseStage = "none"
     /\ br' = [br EXCEPT !.breakerActive = TRUE]
-    /\ UNCHANGED <<mode, cv, za>>
+    /\ UNCHANGED <<mode, cv, za, hs>>
 
 BrSubmitNormalTouchingFootprint ==
     /\ mode = "breaker"
@@ -171,21 +187,21 @@ BrSubmitNormalTouchingFootprint ==
     /\ Broken = "V-20a"
     /\ ~br.admittedUnfixedTouch
     /\ br' = [br EXCEPT !.admittedUnfixedTouch = TRUE]
-    /\ UNCHANGED <<mode, cv, za>>
+    /\ UNCHANGED <<mode, cv, za, hs>>
 
 BrSubmitFix ==
     /\ mode = "breaker"
     /\ br.breakerActive
     /\ ~br.fixSubmitted
     /\ br' = [br EXCEPT !.fixSubmitted = TRUE]
-    /\ UNCHANGED <<mode, cv, za>>
+    /\ UNCHANGED <<mode, cv, za, hs>>
 
 BrLandFixAndStartRelease ==
     /\ mode = "breaker"
     /\ br.fixSubmitted
     /\ ~br.fixLanded
     /\ br' = [br EXCEPT !.fixLanded = TRUE, !.releaseStage = "coalescing"]
-    /\ UNCHANGED <<mode, cv, za>>
+    /\ UNCHANGED <<mode, cv, za, hs>>
 
 BrAdvanceRelease(nextStage) ==
     /\ mode = "breaker"
@@ -201,7 +217,7 @@ BrAdvanceRelease(nextStage) ==
             !.releaseStage = nextStage,
             !.breakerActive = IF clearNow THEN FALSE ELSE br.breakerActive,
             !.clearedAtStage = IF clearNow THEN nextStage ELSE br.clearedAtStage]
-    /\ UNCHANGED <<mode, cv, za>>
+    /\ UNCHANGED <<mode, cv, za, hs>>
 
 (* =====================================================================
    MODE 3: ZERO-AMPLIFICATION READ ISOLATION (V-21)
@@ -211,7 +227,7 @@ ZaMutateEdge ==
     /\ mode = "zero_amp"
     /\ za.edgeCount < 3
     /\ za' = [za EXCEPT !.edgeCount = za.edgeCount + 1, !.eventSeq = za.eventSeq + 1]
-    /\ UNCHANGED <<mode, cv, br>>
+    /\ UNCHANGED <<mode, cv, br, hs>>
 
 ZaReadOnlyQuery ==
     /\ mode = "zero_amp"
@@ -222,7 +238,102 @@ ZaReadOnlyQuery ==
             !.eventSeq = za.eventSeq + 1,
             !.readWrites = za.readWrites + 1]
        ELSE za' = [za EXCEPT !.readCount = za.readCount + 1]
-    /\ UNCHANGED <<mode, cv, br>>
+    /\ UNCHANGED <<mode, cv, br, hs>>
+
+(* =====================================================================
+   MODE 4: HANDSHAKE WAL PUBLISHING, CAS PUSH & CRASH RECOVERY (V-22, V-23)
+   ===================================================================== *)
+
+HsPersistWalIntent ==
+    /\ mode = "handshake"
+    /\ ~hs.crashed
+    /\ hs.walState = "none"
+    /\ hs' = [hs EXCEPT
+        !.walState = "publishing",
+        !.walBase = 0,
+        !.walCandidate = 1]
+    /\ UNCHANGED <<mode, cv, br, za>>
+
+HsConcurrentRemoteAdvance ==
+    /\ mode = "handshake"
+    /\ hs.remoteMain = 0
+    /\ hs.walState \in {"none", "publishing"}
+    /\ hs' = [hs EXCEPT !.remoteMain = 2]
+    /\ UNCHANGED <<mode, cv, br, za>>
+
+HsCasPushRemote ==
+    /\ mode = "handshake"
+    /\ ~hs.crashed
+    /\ hs.remoteMain # 1
+    /\ ( (hs.walState = "publishing" /\ hs.remoteMain = hs.walBase)
+      \/ (Broken = "V-22a" /\ hs.walState = "none" /\ hs.remoteMain = 0)
+      \/ (Broken = "V-22b" /\ hs.walState = "publishing" /\ hs.remoteMain = 2) )
+    /\ hs' = [hs EXCEPT
+        !.remoteMain = 1,
+        !.advancedWithoutWal = hs.advancedWithoutWal \/ (hs.walState # "publishing"),
+        !.casViolated = hs.casViolated \/ (hs.remoteMain # hs.walBase)]
+    /\ UNCHANGED <<mode, cv, br, za>>
+
+HsFastForwardLocal ==
+    /\ mode = "handshake"
+    /\ ~hs.crashed
+    /\ hs.walState = "publishing"
+    /\ hs.remoteMain = hs.walCandidate
+    /\ hs.localMain = hs.walBase
+    /\ hs' = [hs EXCEPT !.localMain = hs.walCandidate]
+    /\ UNCHANGED <<mode, cv, br, za>>
+
+HsFinalizeLanded ==
+    /\ mode = "handshake"
+    /\ ~hs.crashed
+    /\ hs.walState = "publishing"
+    /\ hs.remoteMain = hs.walCandidate
+    /\ hs.localMain = hs.walCandidate
+    /\ hs' = [hs EXCEPT
+        !.receiptRecorded = TRUE,
+        !.walState = "landed"]
+    /\ UNCHANGED <<mode, cv, br, za>>
+
+HsCrashDuringPublishing ==
+    /\ mode = "handshake"
+    /\ ~hs.crashed
+    /\ hs.walState = "publishing"
+    /\ hs' = [hs EXCEPT !.crashed = TRUE]
+    /\ UNCHANGED <<mode, cv, br, za>>
+
+HsRecoverFromWal ==
+    /\ mode = "handshake"
+    /\ hs.crashed
+    /\ hs.walState = "publishing"
+    /\ IF hs.remoteMain = hs.walCandidate
+       THEN IF Broken = "V-23a"
+            THEN hs' = [hs EXCEPT
+                !.walState = "aborted",
+                !.crashed = FALSE,
+                !.reconciled = TRUE,
+                !.splitBrainFinal = TRUE]
+            ELSE hs' = [hs EXCEPT
+                !.localMain = hs.walCandidate,
+                !.receiptRecorded = TRUE,
+                !.walState = "landed",
+                !.crashed = FALSE,
+                !.reconciled = TRUE]
+       ELSE IF hs.remoteMain = hs.walBase
+       THEN IF Broken = "V-23b"
+            THEN hs' = [hs EXCEPT
+                !.walState = "landed",
+                !.crashed = FALSE,
+                !.reconciled = TRUE,
+                !.splitBrainFinal = TRUE]
+            ELSE hs' = [hs EXCEPT
+                !.walState = "aborted",
+                !.crashed = FALSE,
+                !.reconciled = TRUE]
+       ELSE hs' = [hs EXCEPT
+            !.walState = "aborted",
+            !.crashed = FALSE,
+            !.reconciled = TRUE]
+    /\ UNCHANGED <<mode, cv, br, za>>
 
 (* =====================================================================
    SPECIFICATION & INVARIANTS
@@ -231,10 +342,11 @@ ZaReadOnlyQuery ==
 DoneStutter == UNCHANGED vars
 
 Init ==
-    /\ mode \in {"conveyor", "breaker", "zero_amp"}
+    /\ mode \in {"conveyor", "breaker", "zero_amp", "handshake"}
     /\ cv = EmptyConveyor
     /\ br = EmptyBreaker
     /\ za = EmptyZeroAmp
+    /\ hs = EmptyHandshake
 
 Next ==
     \/ (\E isP2 \in BOOLEAN : CvSubmitFirst(isP2))
@@ -251,6 +363,13 @@ Next ==
     \/ (\E nxt \in Plane2States : BrAdvanceRelease(nxt))
     \/ ZaMutateEdge
     \/ ZaReadOnlyQuery
+    \/ HsPersistWalIntent
+    \/ HsConcurrentRemoteAdvance
+    \/ HsCasPushRemote
+    \/ HsFastForwardLocal
+    \/ HsFinalizeLanded
+    \/ HsCrashDuringPublishing
+    \/ HsRecoverFromWal
     \/ DoneStutter
 
 Spec == Init /\ [][Next]_vars
@@ -286,5 +405,24 @@ V21_ZeroAmplificationReadIsolation ==
     mode = "zero_amp" =>
         /\ za.readWrites = 0
         /\ za.eventSeq = za.edgeCount
+
+(* V-22: Plane 1 publishing WAL intent MUST be persisted before advancing refs,
+   and remote --force-with-lease CAS MUST NEVER overwrite a concurrent advance. *)
+V22_PublishingWalBeforeCasAdvance ==
+    mode = "handshake" =>
+        /\ ~hs.advancedWithoutWal
+        /\ ~hs.casViolated
+
+(* V-23: Startup crash-recovery from `publishing` WAL converges idempotently
+   with zero split-brain: landed iff remote & local match candidate with receipt,
+   aborted only when remote never accepted candidate. *)
+V23_HandshakeCrashRecoveryIdempotence ==
+    mode = "handshake" =>
+        /\ ~hs.splitBrainFinal
+        /\ (hs.walState = "landed" =>
+            hs.remoteMain = hs.walCandidate
+            /\ hs.localMain = hs.walCandidate
+            /\ hs.receiptRecorded)
+        /\ (hs.walState = "aborted" => hs.remoteMain # hs.walCandidate)
 
 =============================================================================

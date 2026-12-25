@@ -351,6 +351,18 @@ CREATE TABLE IF NOT EXISTS waves (
     updated_ms INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS wave_publish_intents (
+    wave_id TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    candidate_sha TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    policy_sha256 TEXT NOT NULL,
+    job_id INTEGER,
+    created_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wave_publish_intents_repo ON wave_publish_intents(repo);
+
 CREATE TABLE IF NOT EXISTS release_breakers (
     breaker_id TEXT PRIMARY KEY,
     repo TEXT NOT NULL,
@@ -841,6 +853,18 @@ pub struct WaveRow {
     pub state: String,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WavePublishIntent {
+    pub wave_id: String,
+    pub repo: String,
+    pub base_sha: String,
+    pub candidate_sha: String,
+    pub tree_sha: String,
+    pub policy_sha256: String,
+    pub job_id: Option<u64>,
+    pub created_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1415,7 +1439,7 @@ impl StoreReadOnly {
             "SELECT {SUBMISSION_COLS} FROM submissions
               WHERE repo = ?1
                 AND state = 'landed'
-                AND COALESCE(deploy_state, 'pending') NOT IN ('live', 'reverted')
+                AND COALESCE(deploy_state, 'pending') NOT IN ('live', 'reverted', 'failed')
               ORDER BY updated_ms ASC, submission_id ASC"
         ))?;
         let rows = stmt.query_map(params![repo], parse_submission)?;
@@ -1423,6 +1447,128 @@ impl StoreReadOnly {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub fn list_wave_submissions(&self, wave_id: &str) -> Result<Vec<SubmissionRow>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SUBMISSION_COLS} FROM submissions
+              WHERE wave_id = ?1
+              ORDER BY created_ms ASC, submission_id ASC"
+        ))?;
+        let rows = stmt.query_map(params![wave_id], parse_submission)?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn find_descendant_submissions(&self, submission_id: &str) -> Result<Vec<SubmissionRow>> {
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SUBMISSION_COLS} FROM submissions
+              WHERE supersedes_id = ?1 OR repair_of_id = ?1
+              ORDER BY created_ms ASC, submission_id ASC"
+        ))?;
+        let rows = stmt.query_map(params![submission_id], parse_submission)?;
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_publishing_intents(&self, repo: Option<&str>) -> Result<Vec<WavePublishIntent>> {
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<WavePublishIntent> {
+            Ok(WavePublishIntent {
+                wave_id: row.get(0)?,
+                repo: row.get(1)?,
+                base_sha: row.get(2)?,
+                candidate_sha: row.get(3)?,
+                tree_sha: row.get(4)?,
+                policy_sha256: row.get(5)?,
+                job_id: row.get::<_, Option<i64>>(6)?.map(|v| v as u64),
+                created_ms: row.get::<_, i64>(7)? as u64,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(repo) = repo {
+            let mut stmt = self.conn.prepare(
+                "SELECT wave_id, repo, base_sha, candidate_sha, tree_sha, policy_sha256, job_id, created_ms
+                   FROM wave_publish_intents
+                  WHERE repo = ?1
+                  ORDER BY created_ms ASC, wave_id ASC",
+            )?;
+            let rows = stmt.query_map(params![repo], map_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT wave_id, repo, base_sha, candidate_sha, tree_sha, policy_sha256, job_id, created_ms
+                   FROM wave_publish_intents
+                  ORDER BY created_ms ASC, wave_id ASC",
+            )?;
+            let rows = stmt.query_map([], map_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn has_landed_wave_for_sha(&self, repo: &str, sha: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM waves WHERE repo = ?1 AND state = 'landed' AND head_sha = ?2",
+            params![repo, sha],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn has_publishing_intent_for_sha(&self, repo: &str, sha: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM wave_publish_intents WHERE repo = ?1 AND candidate_sha = ?2",
+            params![repo, sha],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn has_unsigned_main_event_for_sha(&self, repo: &str, sha: &str) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events_outbox
+              WHERE repo = ?1
+                AND event_kind = 'unsigned_main_advance'
+                AND json_extract(payload_json, '$.tip') = ?2",
+            params![repo, sha],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn get_release(&self, release_id: &str) -> Result<Option<ReleaseRow>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {RELEASE_COLS} FROM releases WHERE release_id = ?1"),
+                params![release_id],
+                parse_release,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn latest_landed_wave_head(&self, repo: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT head_sha FROM waves
+                  WHERE repo = ?1 AND state = 'landed' AND head_sha IS NOT NULL
+                  ORDER BY updated_ms DESC, rowid DESC
+                  LIMIT 1",
+                params![repo],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn latest_live_release(&self, repo: &str) -> Result<Option<ReleaseRow>> {
@@ -2143,6 +2289,44 @@ impl Store {
         Ok(row)
     }
 
+    pub fn record_publishing_intent(&self, intent: &WavePublishIntent) -> Result<()> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO wave_publish_intents (
+                wave_id, repo, base_sha, candidate_sha, tree_sha, policy_sha256, job_id, created_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &intent.wave_id,
+                &intent.repo,
+                &intent.base_sha,
+                &intent.candidate_sha,
+                &intent.tree_sha,
+                &intent.policy_sha256,
+                intent.job_id.map(|v| v as i64),
+                intent.created_ms as i64,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE waves
+                SET state = 'publishing', head_sha = ?1, updated_ms = ?2
+              WHERE wave_id = ?3",
+            params![&intent.candidate_sha, ts as i64, &intent.wave_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn clear_publishing_intent(&self, wave_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM wave_publish_intents WHERE wave_id = ?1",
+            params![wave_id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_release_summary(&self, release_id: &str, summary_json: &str) -> Result<()> {
         let ts = now_ms();
         let conn = self.conn.lock().unwrap();
@@ -2316,6 +2500,13 @@ impl Store {
             for sub_id in clears_submission_ids {
                 tx.execute(
                     "UPDATE submissions SET deploy_state = 'reverted', updated_ms = ?1 WHERE submission_id = ?2",
+                    params![ts as i64, sub_id],
+                )?;
+            }
+        } else if next == Plane2State::Failed {
+            for sub_id in clears_submission_ids {
+                tx.execute(
+                    "UPDATE submissions SET deploy_state = 'failed', updated_ms = ?1 WHERE submission_id = ?2",
                     params![ts as i64, sub_id],
                 )?;
             }

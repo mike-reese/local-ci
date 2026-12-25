@@ -62,6 +62,21 @@ pub(super) struct Preparation {
 }
 
 impl Preparation {
+    pub(super) fn new_candidate(
+        candidate_ref: String,
+        prior_job: Option<u64>,
+        prior: runner::PriorSeal,
+    ) -> Self {
+        Self {
+            request_key: None,
+            candidate_ref,
+            speculative: false,
+            prior_job,
+            prior,
+            disposition: Disposition::Candidate,
+        }
+    }
+
     pub(super) fn check(&self, job: &Job) -> Result<()> {
         let id = &job.identity;
         let r = &id.revision;
@@ -150,6 +165,14 @@ impl Job {
                 _ => Disposition::Candidate,
             };
         }
+    }
+
+    pub(super) fn promote_disposition(&mut self) -> Result<()> {
+        self.preparation
+            .as_mut()
+            .context("missing preparation")?
+            .disposition = Disposition::Promoted;
+        Ok(())
     }
 
     pub(super) fn binding(&self, data: &Path, verdict: Verdict) -> Result<Option<String>> {

@@ -89,6 +89,10 @@ fn site_publish() -> PublishConfig {
             "--dir".into(),
             "{sealed_dir}".into(),
         ],
+        build_cmd: vec![],
+        rehearse_cmd: vec![],
+        diff_cmd: vec![],
+        release_cmd: vec![],
         env_file: None,
     }
 }
@@ -114,6 +118,9 @@ fn sample_repo(name: &str, repo_path: PathBuf) -> Repo {
         on_landed: vec![],
         on_deployed: vec![],
         merge: None,
+        integrator_cmd: vec![],
+        repair_cmd: vec![],
+        alert_cmd: vec![],
     };
     match name {
         "app" => {
@@ -2622,7 +2629,6 @@ fn property_sandbox_and_env_are_invariant_across_jobs_and_host_paths() -> Result
             prior_sha,
             policy_sha256,
         };
-        let with_sccache = (next_u64(&mut rng) & 1) == 1;
         let mk_inherited = |job_id: u64, target_hash: &str| {
             let mut env = BTreeMap::<String, std::ffi::OsString>::new();
             env.insert(
@@ -2651,15 +2657,6 @@ fn property_sandbox_and_env_are_invariant_across_jobs_and_host_paths() -> Result
                 format!("/var/lib/local-ci/cache/targets/{repo}/{target_hash}/rust-test-cache")
                     .into(),
             );
-            if with_sccache {
-                env.insert("SCCACHE_DIR".into(), "/var/cache/local-ci-sccache".into());
-                env.insert("SCCACHE_LOCAL_RW_MODE".into(), "READ_ONLY".into());
-                env.insert("SCCACHE_MAX_FRAME_LENGTH".into(), "536870912".into());
-                env.insert(
-                    "SCCACHE_SERVER_UDS".into(),
-                    format!("/tmp/local-ci-{job_id}-sccache.sock").into(),
-                );
-            }
             env
         };
 
@@ -2699,14 +2696,7 @@ fn property_sandbox_and_env_are_invariant_across_jobs_and_host_paths() -> Result
             canonical.target.join("rust-test-cache").as_os_str()
         );
         assert_eq!(env_a["npm_config_cache"], canonical.npm_cache.as_os_str());
-        if with_sccache {
-            assert_eq!(
-                env_a["SCCACHE_SERVER_UDS"],
-                canonical.sccache_uds.as_os_str()
-            );
-        } else {
-            assert!(!env_a.contains_key("SCCACHE_SERVER_UDS"));
-        }
+        assert!(!env_a.contains_key("RUSTC_WRAPPER"));
 
         let job_a_str = job_a.to_string();
         let job_b_str = job_b.to_string();
@@ -2928,12 +2918,7 @@ fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> 
             "pub fn run() -> u32 { dep::val() }\n",
         )?;
 
-        let mut inherited = BTreeMap::new();
-        inherited.insert("SCCACHE_DIR".into(), "/var/cache/local-ci-sccache".into());
-        inherited.insert(
-            "SCCACHE_SERVER_UDS".into(),
-            format!("/tmp/local-ci-{job_id}-sccache.sock").into(),
-        );
+        let inherited = BTreeMap::new();
         let env = runner::step_env(&canonical, &rev, 2, &inherited, false, true, &extra);
         runner::create_scratch(&job_dir, owner())?;
         fs::write(job_dir.join("request.json"), "{}")?;
@@ -2955,7 +2940,7 @@ fn bwrap_jobs_share_canonical_paths_ro_deps_and_hit_cargo_cache() -> Result<()> 
             if [ ! -f "$CARGO_HOME/registry/src/persisted.marker" ]; then
                 echo first > "$CARGO_HOME/registry/src/persisted.marker"
             fi
-            printf '%s\n' "$PWD" "$HOME" "$TMPDIR" "$CARGO_HOME" "$CARGO_TARGET_DIR" "$LOCAL_CI_VERIFY_CACHE" "$LOCAL_CI_RUST_TEST_CACHE" "$SCCACHE_SERVER_UDS" "$npm_config_cache" "$(cat "$CARGO_HOME/registry/src/persisted.marker")"
+            printf '%s\n' "$PWD" "$HOME" "$TMPDIR" "$CARGO_HOME" "$CARGO_TARGET_DIR" "$LOCAL_CI_VERIFY_CACHE" "$LOCAL_CI_RUST_TEST_CACHE" "$npm_config_cache" "$(cat "$CARGO_HOME/registry/src/persisted.marker")"
             "#,
         ]);
         let output = cmd.output()?;

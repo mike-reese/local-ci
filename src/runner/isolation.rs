@@ -34,7 +34,7 @@ pub(crate) fn require_disk_storage(dir: &File) -> Result<()> {
     Ok(())
 }
 
-fn phase_scratch(dir: &Path, phase: Phase) -> Result<PathBuf> {
+fn phase_scratch_with(dir: &Path, require_disk: bool, name: &str) -> Result<PathBuf> {
     let root = dir.join("tmp");
     let parent = open(
         dir,
@@ -58,22 +58,34 @@ fn phase_scratch(dir: &Path, phase: Phase) -> Result<PathBuf> {
             && meta.mode() & 0o777 == 0o700,
         "invalid private job scratch"
     );
-    require_disk_storage(&fd)?;
-    let name = match phase {
-        Phase::Fetch => "fetch",
-        Phase::Build => "build",
-    };
+    if require_disk {
+        require_disk_storage(&fd)?;
+    }
     rustix::fs::mkdirat(&fd, name, Mode::RWXU)?;
     Ok(root.join(name))
 }
 
 fn namespace(dir: &Path, target: &Path, phase: Phase) -> Result<Command> {
+    let name = match phase {
+        Phase::Fetch => "fetch",
+        Phase::Build => "build",
+    };
+    namespace_with(dir, target, phase, true, name)
+}
+
+fn namespace_with(
+    dir: &Path,
+    target: &Path,
+    phase: Phase,
+    require_disk: bool,
+    scratch_name: &str,
+) -> Result<Command> {
     let targets = target
         .parent()
         .and_then(Path::parent)
         .context("invalid CI target")?;
     let paths = SandboxPaths::canonical();
-    let tmp = phase_scratch(dir, phase)?;
+    let tmp = phase_scratch_with(dir, require_disk, scratch_name)?;
     let mut command = Command::new("/usr/bin/bwrap");
     command.env_clear().stdin(Stdio::null()).args([
         "--unshare-user",
@@ -326,40 +338,143 @@ fn sandbox_with_worker(
     if layout.mode == TrustMode::User {
         command.env("LOCAL_CI_USER_MODE", "1");
     }
-    for key in [
-        "LOCAL_CI_BUILDER_USER",
-        "SCCACHE_LOCAL_RW_MODE",
-        "SCCACHE_MAX_FRAME_LENGTH",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            command.env(key, value);
-        }
+    if let Some(value) = std::env::var_os("LOCAL_CI_BUILDER_USER") {
+        command.env("LOCAL_CI_BUILDER_USER", value);
     }
-    for (key, mode) in [("RUSTUP_HOME", "--ro-bind"), ("SCCACHE_DIR", "--bind")] {
-        if let Some(value) = std::env::var_os(key) {
-            let path = PathBuf::from(value);
-            ensure!(
-                path.is_absolute()
-                    && path.parent().is_some()
-                    && path.canonicalize()? == path
-                    && path.is_dir()
-                    && !path.starts_with("/tmp")
-                    && !path.starts_with("/run")
-                    && !etc_roots.iter().any(|r| paths_overlap(&path, r))
-                    && !["jobs", "cache/targets", "cache/dependencies"]
-                        .iter()
-                        .any(|key| {
-                            let protected = data.join(key);
-                            paths_overlap(&path, &protected)
-                        }),
-                "invalid service cache path for {key}"
-            );
-            if !path.starts_with("/usr") || mode == "--bind" {
-                command.arg(mode).arg(&path).arg(&path);
-            }
-            command.env(key, path);
+    if let Some(value) = std::env::var_os("RUSTUP_HOME") {
+        let path = PathBuf::from(value);
+        ensure!(
+            path.is_absolute()
+                && path.parent().is_some()
+                && path.canonicalize()? == path
+                && path.is_dir()
+                && !path.starts_with("/tmp")
+                && !path.starts_with("/run")
+                && !etc_roots.iter().any(|r| paths_overlap(&path, r))
+                && !["jobs", "cache/targets", "cache/dependencies"]
+                    .iter()
+                    .any(|key| {
+                        let protected = data.join(key);
+                        paths_overlap(&path, &protected)
+                    }),
+            "invalid service cache path for RUSTUP_HOME"
+        );
+        if !path.starts_with("/usr") {
+            command.arg("--ro-bind").arg(&path).arg(&path);
         }
+        command.env("RUSTUP_HOME", path);
     }
     command.arg("--chdir").arg(&paths.root).arg("--");
     Ok((command, sandbox_bin))
+}
+
+pub(crate) fn prepare_wave_fetch(dir: &Path, req: &Request, require_disk: bool) -> Result<()> {
+    let Some(fetch) = &req.network_fetch else {
+        return Ok(());
+    };
+    if require_disk {
+        fetch.check_helper()?;
+    }
+    let (program, args) = fetch.argv()?;
+    let paths = SandboxPaths::canonical();
+    let mut command = namespace_with(dir, &req.target, Phase::Fetch, require_disk, "fetch")?;
+    success(
+        command
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", "/tmp")
+            .env("TMPDIR", "/tmp")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("CARGO_TARGET_DIR", &paths.target)
+            .env("LOCAL_CI_SOURCE_DIR", &paths.src)
+            .args(["--chdir", "/tmp"])
+            .arg("--")
+            .arg(program)
+            .args(args),
+    )
+}
+
+pub(crate) fn wave_step_command(
+    layout: &RuntimeLayout,
+    dir: &Path,
+    req: &Request,
+    step_idx: usize,
+    require_disk: bool,
+) -> Result<Command> {
+    let data = &layout.data;
+    let paths = SandboxPaths::canonical();
+    let host_out = dir.join("out");
+    let persistent_registry_src = req.target.join("cargo-registry-src");
+    fs::create_dir_all(&persistent_registry_src)?;
+    fs::create_dir_all(host_out.join("cargo-home/registry/src"))?;
+
+    let dep_registry = data.join("cache/dependencies/cargo/registry");
+    let dep_plan = if dep_registry.join("index").is_dir() && dep_registry.join("cache").is_dir() {
+        let plan = plan_dependencies(data, &paths.out, req.pnpm)?;
+        prepare_mountpoints(&host_out, &req.target, &paths.out, &plan)?;
+        Some(plan)
+    } else {
+        fs::create_dir_all(host_out.join("cargo-home/registry/index"))?;
+        fs::create_dir_all(host_out.join("cargo-home/registry/cache"))?;
+        None
+    };
+
+    let etc_roots = forbidden_etc_roots(Some(&layout.etc));
+    let mut command = namespace_with(
+        dir,
+        &req.target,
+        Phase::Build,
+        require_disk,
+        &format!("build-{step_idx}"),
+    )?;
+    command
+        .arg("--bind")
+        .arg(&host_out)
+        .arg(&paths.out)
+        .arg("--bind")
+        .arg(&persistent_registry_src)
+        .arg(&paths.cargo_registry_src);
+    if let Some(plan) = &dep_plan {
+        for (src, dest) in &plan.ro_binds {
+            command.arg("--ro-bind").arg(src).arg(dest);
+        }
+    }
+    if let Some(tools_dir) = trusted_tools_bin_dir(&layout.bin, data, &etc_roots) {
+        command
+            .arg("--ro-bind")
+            .arg(&tools_dir)
+            .arg(&tools_dir)
+            .env("LOCAL_CI_TOOLS_BIN", &tools_dir);
+    }
+    if let Some(compiler) = req
+        .verification
+        .as_ref()
+        .map(|p| p.verification.compiler.as_path())
+    {
+        if !compiler.starts_with("/usr/")
+            && !compiler.starts_with("/bin/")
+            && !compiler.starts_with("/tmp/")
+            && !paths_overlap(compiler, data)
+            && !etc_roots.iter().any(|r| paths_overlap(compiler, r))
+        {
+            command.arg("--ro-bind").arg(compiler).arg(compiler);
+        }
+    }
+    if let Some(value) = std::env::var_os("RUSTUP_HOME") {
+        let path = PathBuf::from(value);
+        if path.is_absolute()
+            && path.parent().is_some()
+            && path.canonicalize().is_ok_and(|c| c == path)
+            && path.is_dir()
+            && !path.starts_with("/tmp")
+            && !path.starts_with("/run")
+            && !etc_roots.iter().any(|r| paths_overlap(&path, r))
+        {
+            if !path.starts_with("/usr") {
+                command.arg("--ro-bind").arg(&path).arg(&path);
+            }
+            command.env("RUSTUP_HOME", path);
+        }
+    }
+    command.arg("--chdir").arg(&paths.src).arg("--");
+    Ok(command)
 }

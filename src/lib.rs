@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod ipc;
 pub mod land;
 mod lifecycle;
+pub mod live;
 mod merge_tree;
 mod observe;
 mod push;
@@ -269,6 +270,10 @@ struct Wait {
     appear_timeout: Duration,
     #[arg(long, default_value = "4", value_parser = duration)]
     poll_interval: Duration,
+    #[arg(long, default_value = "15", value_parser = duration)]
+    progress_interval: Duration,
+    #[arg(long, default_value = "120", value_parser = duration)]
+    stall_warn: Duration,
 }
 
 impl Target {
@@ -324,11 +329,33 @@ impl Target {
     }
 }
 
+fn state_label(state: Option<State>) -> &'static str {
+    match state {
+        Some(State::Queued) => "queued",
+        Some(State::Running) => "running",
+        Some(State::Passed) => "passed",
+        Some(State::Failed) => "failed",
+        Some(State::Superseded) => "superseded",
+        None => "no_runs",
+    }
+}
+
 fn watch(client: &Client, q: Selector, wait: Option<&Wait>, sync: bool) -> Result<(Value, bool)> {
     let started = Instant::now();
+    let data_dir = RuntimeLayout::resolve().ok().map(|l| l.data);
+    let mut tracker = live::StallTracker::new(started);
+    let mut emit_cpu_delta_ms = 0u64;
     loop {
         let proof = client.lookup(&q)?;
         let state = proof.as_ref().map(|p| p.job.state);
+        let snap = proof
+            .as_ref()
+            .filter(|p| p.job.state.active())
+            .and_then(|p| {
+                data_dir
+                    .as_deref()
+                    .and_then(|data| live::snapshot(data, p.job.job_id))
+            });
         if let Some(w) = wait {
             ensure!(!w.poll_interval.is_zero(), "poll interval must be positive");
             let mut limit = w.timeout;
@@ -336,13 +363,63 @@ fn watch(client: &Client, q: Selector, wait: Option<&Wait>, sync: bool) -> Resul
                 limit = limit.min(w.appear_timeout);
             }
             if state.is_none_or(State::active) && started.elapsed() < limit {
+                let now = Instant::now();
+                let delta = tracker.observe(now, state, snap.as_ref());
+                emit_cpu_delta_ms = emit_cpu_delta_ms.saturating_add(delta.cpu_delta_ms);
+                if tracker.should_emit(now, w.progress_interval, &delta) {
+                    let emit_delta = live::ObserveDelta {
+                        cpu_delta_ms: emit_cpu_delta_ms,
+                        ..delta
+                    };
+                    let elapsed_secs = snap
+                        .as_ref()
+                        .and_then(|s| s.elapsed_secs)
+                        .unwrap_or_else(|| started.elapsed().as_secs());
+                    eprintln!(
+                        "{}",
+                        live::format_watch_line(
+                            proof.as_ref().map(|p| p.job.job_id),
+                            state_label(state),
+                            elapsed_secs,
+                            snap.as_ref(),
+                            &emit_delta,
+                            w.stall_warn.as_secs(),
+                        )
+                    );
+                    tracker.mark_emitted(now);
+                    emit_cpu_delta_ms = 0;
+                }
                 std::thread::sleep(w.poll_interval.min(limit.saturating_sub(started.elapsed())));
                 continue;
+            }
+            if tracker.last_emit_at.is_some() && !w.progress_interval.is_zero() {
+                let now = Instant::now();
+                let delta = tracker.observe(now, state, snap.as_ref());
+                emit_cpu_delta_ms = emit_cpu_delta_ms.saturating_add(delta.cpu_delta_ms);
+                let emit_delta = live::ObserveDelta {
+                    cpu_delta_ms: emit_cpu_delta_ms,
+                    ..delta
+                };
+                let elapsed_secs = snap
+                    .as_ref()
+                    .and_then(|s| s.elapsed_secs)
+                    .unwrap_or_else(|| started.elapsed().as_secs());
+                eprintln!(
+                    "{}",
+                    live::format_watch_line(
+                        proof.as_ref().map(|p| p.job.job_id),
+                        state_label(state),
+                        elapsed_secs,
+                        snap.as_ref(),
+                        &emit_delta,
+                        w.stall_warn.as_secs(),
+                    )
+                );
             }
         }
         let ok = state == Some(State::Passed);
         let mut value = if let Some(p) = proof {
-            json!({
+            let mut val = json!({
                 "ok": ok,
                 "target": q,
                 "state": p.job.state,
@@ -353,7 +430,11 @@ fn watch(client: &Client, q: Selector, wait: Option<&Wait>, sync: bool) -> Resul
                 "runs": [p.job],
                 "receipt": p.receipt,
                 "unit": runner::unit(p.job.job_id)
-            })
+            });
+            if let Some(live_snap) = snap {
+                val["live"] = json!(live_snap);
+            }
+            val
         } else {
             json!({
                 "ok": false,
@@ -938,6 +1019,53 @@ pub fn main() -> ExitCode {
                 eprintln!("local-ci: {e:#}");
             }
             ExitCode::from(e.downcast_ref::<verdict::Outcome>().map_or(2, |v| v.exit()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod watch_cli_tests {
+    use super::*;
+
+    #[test]
+    fn watch_flags_preserve_defaults_and_accept_overrides() {
+        let cli = Cli::try_parse_from([
+            "local-ci",
+            "watch",
+            "--repo",
+            ".",
+            "--timeout",
+            "1800",
+            "--json",
+        ])
+        .expect("default watch args parse");
+        assert!(cli.json);
+        match cli.action {
+            Action::Watch { wait, .. } => {
+                assert_eq!(wait.timeout, Duration::from_secs(1800));
+                assert_eq!(wait.progress_interval, Duration::from_secs(15));
+                assert_eq!(wait.stall_warn, Duration::from_secs(120));
+            }
+            _ => panic!("expected Watch action"),
+        }
+
+        let custom = Cli::try_parse_from([
+            "local-ci",
+            "watch",
+            "--repo",
+            ".",
+            "--progress-interval",
+            "0",
+            "--stall-warn",
+            "60",
+        ])
+        .expect("custom watch args parse");
+        match custom.action {
+            Action::Watch { wait, .. } => {
+                assert_eq!(wait.progress_interval, Duration::ZERO);
+                assert_eq!(wait.stall_warn, Duration::from_secs(60));
+            }
+            _ => panic!("expected Watch action"),
         }
     }
 }

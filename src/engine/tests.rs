@@ -4741,4 +4741,36 @@ fn run_job_persists_diff_id_provenance_and_verdict_summary_in_sqlite() -> Result
     assert_eq!(rec2_status.as_deref(), Some("unknown"));
     Ok(())
 }
+
+#[test]
+fn job_view_attaches_live_progress_while_active_and_omits_when_finished() -> Result<()> {
+    let f = Fixture::new("example")?;
+    let job = f.claim("main")?;
+    let out = f.data.join("jobs").join(job.job_id.to_string()).join("out");
+    fs::create_dir_all(&out)?;
+    crate::live::write_step_progress(
+        &out,
+        &crate::live::StepProgress {
+            job_id: job.job_id,
+            step_index: 1,
+            step_total: 2,
+            command: "cargo test --release".into(),
+            started_at_unix: crate::live::now_unix().saturating_sub(12),
+            stage: Some("test".into()),
+        },
+    );
+
+    let active_view = f.engine.job_view(&f.name, job.job_id)?;
+    assert_eq!(active_view["state"], "active");
+    assert_eq!(active_view["live"]["step_index"], 1);
+    assert_eq!(active_view["live"]["step_total"], 2);
+    assert_eq!(active_view["live"]["stage"], "test");
+    assert_eq!(active_view["live"]["command"], "cargo test --release");
+
+    f.engine.finish(&job, Ok(None))?;
+    let done_view = f.engine.job_view(&f.name, job.job_id)?;
+    assert_eq!(done_view["state"], "passed");
+    assert!(done_view.get("live").is_none());
+    Ok(())
+}
 mod preparation;

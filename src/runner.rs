@@ -504,6 +504,10 @@ pub(crate) fn step_env(
     put("LOCAL_CI_BUILD_SHA", r.sha.clone().into());
     put("LOCAL_CI_JOBS", jobs.to_string().into());
     put(
+        "LOCAL_CI_PROGRESS_PATH",
+        paths.out.join("progress.json").into_os_string(),
+    );
+    put(
         "LOCAL_CI_VERIFY_CACHE",
         paths.target.join("verify-cache").into_os_string(),
     );
@@ -704,6 +708,17 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
     };
     for (index, step) in req.steps.iter().enumerate() {
         let (program, args) = step.split_first().context("empty CI step")?;
+        crate::live::write_step_progress(
+            out,
+            &crate::live::StepProgress {
+                job_id: req.job_id,
+                step_index: index + 1,
+                step_total: req.steps.len(),
+                command: step.join(" "),
+                started_at_unix: crate::live::now_unix(),
+                stage: None,
+            },
+        );
         let mut cmd = build(program);
         cmd.args(args);
         if req.pnpm && program == "pnpm" {
@@ -764,6 +779,21 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
                     Some(prior_bin)
                 }
                 DeployKind::Restart => {
+                    crate::live::write_step_progress(
+                        out,
+                        &crate::live::StepProgress {
+                            job_id: req.job_id,
+                            step_index: req.steps.len(),
+                            step_total: req.steps.len(),
+                            command: if artifacts.binary_build.is_empty() {
+                                artifacts.binary.clone()
+                            } else {
+                                artifacts.binary_build.join(" ")
+                            },
+                            started_at_unix: crate::live::now_unix(),
+                            stage: Some("artifact_build".into()),
+                        },
+                    );
                     let binary = out.join(&artifacts.binary);
                     if let Some((prog, args)) = artifacts.binary_build.split_first() {
                         success(build(prog).args(args).env("LOCAL_CI_DEPLOY_REPO", src))?;
@@ -783,6 +813,21 @@ fn execute_in(paths: &SandboxPaths, req: &Request, jobs: u64) -> Result<()> {
                 }
             };
             if let Some(codegen) = codegen_bin {
+                crate::live::write_step_progress(
+                    out,
+                    &crate::live::StepProgress {
+                        job_id: req.job_id,
+                        step_index: req.steps.len(),
+                        step_total: req.steps.len(),
+                        command: if artifacts.web_build.is_empty() {
+                            artifacts.web_archive.clone()
+                        } else {
+                            artifacts.web_build.join(" ")
+                        },
+                        started_at_unix: crate::live::now_unix(),
+                        stage: Some("web_build".into()),
+                    },
+                );
                 if let Some((prog, args)) = artifacts.web_build.split_first() {
                     success(build(prog).args(args).env("LOCAL_CI_CODEGEN_BIN", &codegen))?;
                 }

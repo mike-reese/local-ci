@@ -687,6 +687,11 @@ impl Engine {
             "normal"
         });
         out["unit"] = json!(runner::unit(job.job_id));
+        if job.state.active() {
+            if let Some(live) = crate::live::snapshot(&self.data, job.job_id) {
+                out["live"] = json!(live);
+            }
+        }
         Ok(out)
     }
 }

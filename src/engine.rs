@@ -13,8 +13,10 @@ use crate::receipt::{
 };
 use crate::{gc, runner, vcs, verdict};
 use anyhow::{ensure, Context, Result};
+pub(crate) use planes::{apply_minimal_systemd_manager_env, plane1_systemd_run_available};
 pub use planes::{
-    plane2_slice_argv, run_plane2_in_release_slice, MonotoneRepairTracker, RepairProgress,
+    plane1_scope_unit_name, plane1_slice_argv, plane2_slice_argv, run_plane2_in_release_slice,
+    MonotoneRepairTracker, RepairProgress, LAND_SLICE, RELEASE_SLICE,
 };
 pub use preparation::{Attempt, Prepare};
 use preparation::{Disposition, Preparation};

@@ -568,15 +568,119 @@ pub(crate) fn wave_step_env(
     base_env
 }
 
-/// Runs Plane 1 wave verification steps inside `bwrap --unshare-net` (with optional
-/// `Phase::Fetch` for `network_fetch`), canonical `/tmp/ci` mounts, `LOCAL_CI_PLANE=1`,
-/// `LOCAL_CI_USER_MODE=1` in rootless mode, and full `ci.verdict.v1` verification.
+pub(crate) struct SandboxedWaveOutput {
+    pub report: Option<verdict::Envelope>,
+    pub cgroup_peak_bytes: Option<u64>,
+}
+
+pub(crate) fn parse_proc_cgroup_v2_path(proc_cgroup: &str) -> Option<String> {
+    for line in proc_cgroup.lines() {
+        if let Some(rel) = line.strip_prefix("0::") {
+            let trimmed = rel.trim();
+            if !trimmed.is_empty() && trimmed.starts_with('/') {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn read_cgroup_memory_peak_from(
+    proc_cgroup_path: &Path,
+    cgroup_root: &Path,
+) -> Option<u64> {
+    let proc_text = fs::read_to_string(proc_cgroup_path).ok()?;
+    let rel = parse_proc_cgroup_v2_path(&proc_text)?;
+    let rel_trimmed = rel.trim_start_matches('/');
+    if rel_trimmed.is_empty() {
+        return None;
+    }
+    let peak_path = cgroup_root.join(rel_trimmed).join("memory.peak");
+    let peak_text = fs::read_to_string(peak_path).ok()?;
+    crate::live::parse_cgroup_u64(&peak_text)
+}
+
+fn write_peak_best_effort(peak_out: &Path, peak_bytes: u64) {
+    let target = if peak_out.parent().is_some_and(|p| p.as_os_str().is_empty()) {
+        Path::new(".").join(peak_out)
+    } else {
+        peak_out.to_path_buf()
+    };
+    let _ = atomic(&target, format!("{peak_bytes}\n").as_bytes(), 0o600);
+}
+
+fn is_local_ci_binary(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| matches!(name, "local-ci" | "ci-guard"))
+}
+
+fn resolve_scope_exec_bin(layout: &RuntimeLayout) -> Option<PathBuf> {
+    if is_local_ci_binary(&layout.bin) {
+        return Some(layout.bin.clone());
+    }
+    std::env::current_exe()
+        .ok()
+        .filter(|exe| is_local_ci_binary(exe))
+}
+
+/// Internal helper invoked inside a transient `systemd-run --user --scope` unit.
+/// Spawns the wrapped command (e.g. `bwrap`), waits for it to exit, reads the scope's
+/// `memory.peak` from cgroupfs while still alive inside the scope (race-free), writes
+/// it atomically to `peak_out` (best-effort), and exits with the child's exact status.
+pub fn scope_exec(peak_out: &Path, command: &[OsString]) -> std::process::ExitCode {
+    use std::os::unix::process::ExitStatusExt;
+    let Some((program, args)) = command.split_first() else {
+        eprintln!("local-ci __scope-exec: missing command");
+        return std::process::ExitCode::from(2);
+    };
+    let status = match Command::new(program).args(args).status() {
+        Ok(status) => status,
+        Err(err) => {
+            eprintln!(
+                "local-ci __scope-exec: failed to spawn {}: {err}",
+                Path::new(program).display()
+            );
+            return std::process::ExitCode::from(127);
+        }
+    };
+    if let Some(peak) =
+        read_cgroup_memory_peak_from(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"))
+    {
+        write_peak_best_effort(peak_out, peak);
+    }
+    if let Some(code) = status.code() {
+        return std::process::ExitCode::from(code as u8);
+    }
+    if let Some(sig) = status.signal() {
+        // Disable core dumps for this thin wrapper before re-raising the child signal.
+        unsafe {
+            let zero = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_CORE, &zero);
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+        return std::process::ExitCode::from((128 + sig) as u8);
+    }
+    std::process::ExitCode::FAILURE
+}
+
+/// Runs Plane 1 wave verification steps inside `bwrap --unshare-net` (wrapped in a
+/// transient `local-ci-land.slice` scope when `systemd-run --user --scope` is available,
+/// with optional `Phase::Fetch` for `network_fetch`), canonical `/tmp/ci` mounts,
+/// `LOCAL_CI_PLANE=1`, `LOCAL_CI_USER_MODE=1` in rootless mode, full `ci.verdict.v1`
+/// verification, and race-free cgroup `memory.peak` capture.
 pub(crate) fn execute_wave_sandboxed(
     layout: &RuntimeLayout,
     dir: &Path,
     req: &Request,
     require_disk: bool,
-) -> Result<Option<verdict::Envelope>> {
+) -> Result<SandboxedWaveOutput> {
     let r = &req.identity.revision;
     let src = dir.join("src");
     let out = dir.join("out");
@@ -605,8 +709,15 @@ pub(crate) fn execute_wave_sandboxed(
         .filter_map(|(k, v)| k.into_string().ok().map(|k| (k, v)))
         .collect();
     let base_env = wave_step_env(layout, &paths, req, jobs, &inherited);
+    let use_systemd_run = crate::engine::plane1_systemd_run_available();
+    let scope_exec_bin = if use_systemd_run {
+        resolve_scope_exec_bin(layout)
+    } else {
+        None
+    };
 
     let mut report = None;
+    let mut max_cgroup_peak: Option<u64> = None;
     for (idx, step) in req.steps.iter().enumerate() {
         let (program, args) = step.split_first().context("empty verification step")?;
         crate::live::write_step_progress(
@@ -620,15 +731,15 @@ pub(crate) fn execute_wave_sandboxed(
                 stage: Some("plane1_wave".into()),
             },
         );
-        let mut cmd = isolation::wave_step_command(layout, dir, req, idx, require_disk)?;
-        cmd.envs(&base_env).arg(program).args(args);
+        let mut step_env = base_env.clone();
+        let mut step_args: Vec<OsString> = args.iter().map(OsString::from).collect();
         if req.pnpm && program == "pnpm" {
-            cmd.arg("--store-dir")
-                .arg(&paths.pnpm)
-                .arg("--config.minimum-release-age=0");
+            step_args.push("--store-dir".into());
+            step_args.push(paths.pnpm.as_os_str().to_owned());
+            step_args.push("--config.minimum-release-age=0".into());
         }
         if program == "cargo" && args.iter().any(|arg| arg == "--release") {
-            cmd.env("CARGO_INCREMENTAL", "0");
+            step_env.insert("CARGO_INCREMENTAL".to_owned(), OsString::from("0"));
         }
         let is_verdict_step = req.verification.is_some() && idx + 1 == req.steps.len();
         if let Some(plan) = req.verification.as_ref().filter(|_| is_verdict_step) {
@@ -640,11 +751,38 @@ pub(crate) fn execute_wave_sandboxed(
                 plan.verification.compiler_hash(false)? == plan.compiler_sha256,
                 "compiler changed before verification"
             );
-            plan.environment(&mut cmd, req, &paths.out);
+            for (k, v) in plan.env_pairs(req, &paths.out) {
+                step_env.insert(k.to_owned(), v);
+            }
         }
+        let unit_name = crate::engine::plane1_scope_unit_name(&req.job_id.to_string(), idx);
+        let peak_out = (use_systemd_run && scope_exec_bin.is_some())
+            .then(|| dir.join("tmp").join(format!("scope-peak-{idx}.txt")));
+        let mut cmd = isolation::wave_step_command(&isolation::WaveStepSpec {
+            layout,
+            dir,
+            req,
+            step_idx: idx,
+            require_disk,
+            step_env: &step_env,
+            program,
+            args: &step_args,
+            unit_name: &unit_name,
+            use_systemd_run,
+            scope_exec_bin: scope_exec_bin.as_deref(),
+            peak_out: peak_out.as_deref(),
+        })?;
         let output = cmd
             .output()
             .with_context(|| format!("running sandboxed wave verification step {program}"))?;
+        if let Some(peak_path) = peak_out.as_deref() {
+            if let Ok(text) = fs::read_to_string(peak_path) {
+                if let Some(peak) = crate::live::parse_cgroup_u64(&text) {
+                    max_cgroup_peak = Some(max_cgroup_peak.map_or(peak, |cur| cur.max(peak)));
+                }
+            }
+            let _ = fs::remove_file(peak_path);
+        }
         if let Some(plan) = req.verification.as_ref().filter(|_| is_verdict_step) {
             let env_report = verdict::read(
                 &out,
@@ -675,7 +813,10 @@ pub(crate) fn execute_wave_sandboxed(
             && vcs::git(&src, &["diff", "--name-only", "HEAD"])?.is_empty(),
         "CI changed tracked files"
     );
-    Ok(report)
+    Ok(SandboxedWaveOutput {
+        report,
+        cgroup_peak_bytes: max_cgroup_peak,
+    })
 }
 
 #[cfg(test)]
@@ -1488,6 +1629,43 @@ mod tests {
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o555))?;
         cleanup(data, 42)?;
         assert!(!data.join("jobs/42/out").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn parse_and_read_nested_cgroup_v2_memory_peak() -> Result<()> {
+        assert_eq!(
+            parse_proc_cgroup_v2_path(
+                "0::/user.slice/user-1000.slice/user@1000.service/local.slice/local-ci.slice/local-ci-land.slice/local-ci-wave-7-0-1.scope\n"
+            ),
+            Some(
+                "/user.slice/user-1000.slice/user@1000.service/local.slice/local-ci.slice/local-ci-land.slice/local-ci-wave-7-0-1.scope"
+                    .to_owned()
+            )
+        );
+        assert_eq!(parse_proc_cgroup_v2_path("1:name=systemd:/foo\n"), None);
+        assert_eq!(parse_proc_cgroup_v2_path("0::\n"), None);
+
+        let dir = tempfile::tempdir()?;
+        let cg_root = dir.path().join("cgroup");
+        let nested = cg_root.join(
+            "user.slice/user-1000.slice/user@1000.service/local.slice/local-ci.slice/local-ci-land.slice/local-ci-wave-7-0-1.scope",
+        );
+        fs::create_dir_all(&nested)?;
+        fs::write(nested.join("memory.peak"), b"16777216\n")?;
+
+        let proc_cg = dir.path().join("proc-cgroup");
+        fs::write(
+            &proc_cg,
+            "0::/user.slice/user-1000.slice/user@1000.service/local.slice/local-ci.slice/local-ci-land.slice/local-ci-wave-7-0-1.scope\n",
+        )?;
+        assert_eq!(
+            read_cgroup_memory_peak_from(&proc_cg, &cg_root),
+            Some(16_777_216)
+        );
+
+        fs::write(&proc_cg, "0::/\n")?;
+        assert_eq!(read_cgroup_memory_peak_from(&proc_cg, &cg_root), None);
         Ok(())
     }
 }

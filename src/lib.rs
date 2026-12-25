@@ -138,6 +138,13 @@ enum Action {
         jobs: u64,
         request_digest: String,
     },
+    #[command(name = "__scope-exec", hide = true)]
+    ScopeExec {
+        #[arg(long)]
+        peak_out: PathBuf,
+        #[arg(last = true, required = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     Vcs(vcs::Vcs),
     Deploy(deploy::Deploy),
     Gc {
@@ -705,6 +712,7 @@ fn execute(cli: Cli, client: &Client) -> Result<(Value, bool)> {
         | Action::Daemon { .. }
         | Action::Worker { .. }
         | Action::WorkerSteps { .. }
+        | Action::ScopeExec { .. }
         | Action::HookPostTool
         | Action::HookStop { .. }
         | Action::RegisterRepo(_)
@@ -1069,6 +1077,9 @@ pub fn main() -> ExitCode {
     if let Action::Direct(check) = cli.action {
         return check.run(cli.json);
     }
+    if let Action::ScopeExec { peak_out, command } = cli.action {
+        return runner::scope_exec(&peak_out, &command);
+    }
     let json = cli.json || matches!(cli.action, Action::HookPostTool | Action::HookStop { .. });
     match execute(cli, &Client::system()) {
         Ok((val, success)) => {
@@ -1164,5 +1175,52 @@ mod watch_cli_tests {
             resolve_cli_repo("personal--lifeos-blood"),
             "personal--lifeos-blood"
         );
+    }
+
+    #[test]
+    fn scope_exec_cli_preserves_trailing_bwrap_args_and_global_looking_flags() {
+        let cli = Cli::try_parse_from([
+            "local-ci",
+            "__scope-exec",
+            "--peak-out",
+            "/tmp/scope-peak-0.txt",
+            "--",
+            "/usr/bin/bwrap",
+            "--clearenv",
+            "--setenv",
+            "FOO",
+            "bar",
+            "--",
+            "/usr/bin/echo",
+            "--json",
+            "--config",
+            "not-a-flag",
+        ])
+        .expect("__scope-exec args parse");
+        match cli.action {
+            Action::ScopeExec { peak_out, command } => {
+                assert_eq!(peak_out, PathBuf::from("/tmp/scope-peak-0.txt"));
+                let strings: Vec<String> = command
+                    .into_iter()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(
+                    strings,
+                    vec![
+                        "/usr/bin/bwrap",
+                        "--clearenv",
+                        "--setenv",
+                        "FOO",
+                        "bar",
+                        "--",
+                        "/usr/bin/echo",
+                        "--json",
+                        "--config",
+                        "not-a-flag",
+                    ]
+                );
+            }
+            _ => panic!("expected ScopeExec action"),
+        }
     }
 }

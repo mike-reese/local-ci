@@ -112,20 +112,33 @@ impl Plan {
         }))
     }
 
-    pub fn environment(&self, command: &mut Command, req: &Request, out: &Path) {
+    pub fn env_pairs(&self, req: &Request, out: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
         let id = &req.identity;
-        command
-            .env("LOCAL_CI_VERDICT_PATH", out.join(NAME))
-            .env("LOCAL_CI_JOB_ID", req.job_id.to_string())
-            .env("LOCAL_CI_ATTEMPT", id.attempt.to_string())
-            .env("LOCAL_CI_BUILD_TREE", &id.revision.tree)
-            .env(
+        vec![
+            ("LOCAL_CI_VERDICT_PATH", out.join(NAME).into_os_string()),
+            ("LOCAL_CI_JOB_ID", req.job_id.to_string().into()),
+            ("LOCAL_CI_ATTEMPT", id.attempt.to_string().into()),
+            ("LOCAL_CI_BUILD_TREE", id.revision.tree.clone().into()),
+            (
                 "LOCAL_CI_VERIFICATION_POLICY_SHA256",
-                &id.revision.policy_sha256,
-            )
-            .env("LOCAL_CI_PLAN_SHA256", &self.plan_sha256)
-            .env("LOCAL_CI_COMPILER_PATH", &self.verification.compiler)
-            .env("LOCAL_CI_COMPILER_SHA256", &self.compiler_sha256);
+                id.revision.policy_sha256.clone().into(),
+            ),
+            ("LOCAL_CI_PLAN_SHA256", self.plan_sha256.clone().into()),
+            (
+                "LOCAL_CI_COMPILER_PATH",
+                self.verification.compiler.as_os_str().to_owned(),
+            ),
+            (
+                "LOCAL_CI_COMPILER_SHA256",
+                self.compiler_sha256.clone().into(),
+            ),
+        ]
+    }
+
+    pub fn environment(&self, command: &mut Command, req: &Request, out: &Path) {
+        for (key, value) in self.env_pairs(req, out) {
+            command.env(key, value);
+        }
     }
 }
 

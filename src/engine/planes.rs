@@ -15,16 +15,108 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 pub const RELEASE_BREAKER_THRESHOLD: usize = 2;
+pub const LAND_SLICE: &str = "local-ci-land.slice";
 pub const RELEASE_SLICE: &str = "local-ci-release.slice";
 pub const DEFAULT_MAX_REPAIR_ATTEMPTS: usize = 4;
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+static PLANE1_SCOPE_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAND_SYSTEMD_RUN_AVAILABLE: OnceLock<bool> = OnceLock::new();
 static SYSTEMD_RUN_AVAILABLE: OnceLock<bool> = OnceLock::new();
 
 fn next_unique_id(prefix: &str, scope: &str, seed: &str) -> String {
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let ts = now_ms();
     make_id(prefix, format!("{scope}:{seed}:{ts}:{seq}").as_bytes())
+}
+
+fn sanitize_unit_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Generates a unique transient scope unit name for a Plane 1 wave step:
+/// `local-ci-wave-<sanitized_job_id>-<step_idx>-<seq>.scope`.
+pub fn plane1_scope_unit_name(job_id: &str, step_idx: usize) -> String {
+    let sanitized = sanitize_unit_component(job_id);
+    let n = PLANE1_SCOPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = (u64::from(std::process::id()) * 1_000_000).saturating_add(n);
+    format!("local-ci-wave-{sanitized}-{step_idx}-{seq}.scope")
+}
+
+/// Wraps a Plane 1 wave command inside
+/// `systemd-run --user --scope --quiet --slice=local-ci-land.slice --unit=<unit> --expand-environment=no -- ...`
+/// when `use_systemd_run` is enabled (zero static compute caps or property overrides).
+pub fn plane1_slice_argv(argv: &[String], unit_name: &str, use_systemd_run: bool) -> Vec<String> {
+    if !use_systemd_run || argv.is_empty() {
+        return argv.to_vec();
+    }
+    let slice_arg = format!("--slice={LAND_SLICE}");
+    let unit_arg = format!("--unit={unit_name}");
+    let mut wrapped = Vec::with_capacity(argv.len() + 8);
+    wrapped.push("/usr/bin/systemd-run".to_owned());
+    wrapped.push("--user".to_owned());
+    wrapped.push("--scope".to_owned());
+    wrapped.push("--quiet".to_owned());
+    wrapped.push(slice_arg);
+    wrapped.push(unit_arg);
+    wrapped.push("--expand-environment=no".to_owned());
+    wrapped.push("--".to_owned());
+    wrapped.extend(argv.iter().cloned());
+    wrapped
+}
+
+pub(crate) fn apply_minimal_systemd_manager_env(cmd: &mut Command) {
+    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    for key in [
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "USER",
+        "HOME",
+    ] {
+        if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            cmd.env(key, val);
+        }
+    }
+}
+
+pub(crate) fn plane1_systemd_run_available() -> bool {
+    if std::env::var("LOCAL_CI_NO_SYSTEMD_RUN").as_deref() == Ok("1") {
+        return false;
+    }
+    *LAND_SYSTEMD_RUN_AVAILABLE.get_or_init(|| {
+        if !Path::new("/usr/bin/systemd-run").is_file() {
+            return false;
+        }
+        let mut cmd = Command::new("/usr/bin/systemd-run");
+        apply_minimal_systemd_manager_env(&mut cmd);
+        cmd.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            &format!("--slice={LAND_SLICE}"),
+            "--expand-environment=no",
+            "--",
+            "/usr/bin/true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    })
 }
 
 /// Wraps a Plane 2 release command inside `systemd-run --user --scope --quiet --slice=local-ci-release.slice -- ...`
@@ -495,6 +587,7 @@ struct FoldBatchResult {
 struct VerifiedWave {
     job: Job,
     report: Option<verdict::Envelope>,
+    cgroup_peak_bytes: Option<u64>,
     full_gate: bool,
     policy_sha256: String,
     repaired: bool,
@@ -1326,11 +1419,17 @@ impl Engine {
         let (span_job_id, cpu_user_ms, peak_rss_bytes, cache_hits, work_units_json, replay_token) =
             match &verify_res {
                 Ok(verified) => {
-                    let (cpu, rss, hits) = verified
+                    let (cpu, verdict_rss, hits) = verified
                         .report
                         .as_ref()
                         .map(verdict::Envelope::resource_totals)
                         .unwrap_or((None, None, None));
+                    let rss = match (verified.cgroup_peak_bytes, verdict_rss) {
+                        (Some(cg), Some(v)) => Some(cg.max(v)),
+                        (Some(cg), None) => Some(cg),
+                        (None, Some(v)) => Some(v),
+                        (None, None) => None,
+                    };
                     let wu = verified
                         .report
                         .as_ref()
@@ -1735,7 +1834,7 @@ impl Engine {
             }
         };
 
-        let exec_res = (|| -> Result<Option<verdict::Envelope>> {
+        let exec_res = (|| -> Result<runner::SandboxedWaveOutput> {
             let mut verify_identity = job.identity.clone();
             verify_identity.revision.prior_sha = base_main.to_owned();
             let steps = runner::steps(repo_cfg, &verify_identity);
@@ -1768,7 +1867,7 @@ impl Engine {
 
             runner::execute_wave_sandboxed(&layout, &job_dir, &req, self.owner.is_some())
         })();
-        let seal_res = exec_res.and_then(|report| {
+        let seal_res = exec_res.and_then(|wave_out| {
             let artifacts = if let Some(spec) = &repo_cfg.artifacts {
                 Some(runner::seal(
                     &self.data,
@@ -1785,14 +1884,18 @@ impl Engine {
                     crate::deploy::seal(&job_dir, self.builder, publish)?;
                 }
             }
-            Ok((report, artifacts))
+            Ok((wave_out, artifacts))
         });
 
         let _ = gc::revoke(&lease);
         drop(lease);
 
         match seal_res {
-            Ok((report, artifacts)) => {
+            Ok((wave_out, artifacts)) => {
+                let runner::SandboxedWaveOutput {
+                    report,
+                    cgroup_peak_bytes,
+                } = wave_out;
                 let require_artifacts = repo_cfg.requires_sealed_artifacts(Scope::Landed);
                 let binding = job.binding(&self.data, Verdict::Passed)?;
                 let proof = Receipt::issue(
@@ -1819,6 +1922,7 @@ impl Engine {
                 Ok(VerifiedWave {
                     job: passed_job,
                     report,
+                    cgroup_peak_bytes,
                     full_gate,
                     policy_sha256,
                     repaired: false,

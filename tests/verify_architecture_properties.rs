@@ -1,5 +1,8 @@
 use local_ci::config::{ArtifactSpec, DeployRules, Registry, Repo, TrustMode, MAIN};
-use local_ci::engine::{plane2_slice_argv, Engine, MonotoneRepairTracker, RepairProgress};
+use local_ci::engine::{
+    plane1_scope_unit_name, plane1_slice_argv, plane2_slice_argv, Engine, MonotoneRepairTracker,
+    RepairProgress, LAND_SLICE,
+};
 use local_ci::land::{
     self, advance_release, mark_landed, LandCancelArgs, LandSubmitArgs, ReleaseAdvance,
 };
@@ -1439,4 +1442,355 @@ fn plane2_slice_isolation_without_static_caps() {
 
     assert_eq!(plane2_slice_argv(&raw, false), raw);
     assert!(plane2_slice_argv(&[], true).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 8. Plane 1 slice isolation without static caps (ADR-04, P1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plane1_slice_isolation_without_static_caps() {
+    assert_eq!(LAND_SLICE, "local-ci-land.slice");
+
+    // Unique unit naming per step and retry, with unsafe characters sanitized.
+    let u1 = plane1_scope_unit_name("42", 0);
+    let u2 = plane1_scope_unit_name("42", 0);
+    let u3 = plane1_scope_unit_name("42", 1);
+    let u_bad = plane1_scope_unit_name("job/42:retry bad", 2);
+    for unit in [&u1, &u2, &u3, &u_bad] {
+        assert!(
+            unit.starts_with("local-ci-wave-"),
+            "unexpected prefix: {unit}"
+        );
+        assert!(unit.ends_with(".scope"), "unexpected suffix: {unit}");
+        let body = unit
+            .strip_prefix("local-ci-wave-")
+            .unwrap()
+            .strip_suffix(".scope")
+            .unwrap();
+        assert!(
+            body.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            "unsanitized character in unit name: {unit}"
+        );
+    }
+    assert_ne!(u1, u2, "retries of same job+step must never collide");
+    assert_ne!(u1, u3, "different steps must get distinct scope units");
+    assert!(u_bad.starts_with("local-ci-wave-job-42-retry-bad-2-"));
+
+    let raw: Vec<String> = vec![
+        "/usr/bin/bwrap".into(),
+        "--clearenv".into(),
+        "--".into(),
+        "/usr/bin/true".into(),
+    ];
+    let wrapped = plane1_slice_argv(&raw, &u1, true);
+    let expected_unit_arg = format!("--unit={u1}");
+    assert_eq!(
+        &wrapped[..8],
+        &[
+            "/usr/bin/systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "--slice=local-ci-land.slice",
+            expected_unit_arg.as_str(),
+            "--expand-environment=no",
+            "--",
+        ]
+    );
+    assert_eq!(&wrapped[8..], raw.as_slice());
+
+    for arg in &wrapped[..8] {
+        for forbidden in [
+            "CPUQuota",
+            "MemoryHigh",
+            "MemoryMax",
+            "IOWeight",
+            "TasksMax",
+            "CARGO_BUILD_JOBS",
+            "-p",
+            "--property",
+        ] {
+            assert!(
+                !arg.contains(forbidden),
+                "plane1_slice_argv must not inject static cap '{forbidden}': {wrapped:?}"
+            );
+        }
+    }
+
+    assert_eq!(plane1_slice_argv(&raw, &u1, false), raw);
+    assert!(plane1_slice_argv(&[], &u1, true).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 9. Plane 1 live transient scope, race-free memory.peak & bwrap --clearenv (V-06)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn plane1_scope_exec_captures_memory_peak_and_preserves_bwrap_clearenv() {
+    if !Path::new("/usr/bin/bwrap").is_file() || !Path::new("/usr/bin/systemd-run").is_file() {
+        return;
+    }
+    let probe_ok = Command::new("/usr/bin/systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--slice=local-ci-land.slice",
+            "--expand-environment=no",
+            "--",
+            "/usr/bin/true",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !probe_ok {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let peak_ok_path = dir.path().join("peak-ok.txt");
+    let unit_ok = plane1_scope_unit_name("scope-test", 0);
+
+    // Part A: Direct __scope-exec + live systemd-run --user --scope --slice=local-ci-land.slice
+    // wrapping bwrap --clearenv. Verify non-zero memory.peak AND zero leakage of
+    // XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS into the sandboxed command.
+    let inner_argv: Vec<String> = vec![
+        CI_BIN.to_owned(),
+        "__scope-exec".into(),
+        "--peak-out".into(),
+        peak_ok_path.to_string_lossy().into_owned(),
+        "--".into(),
+        "/usr/bin/bwrap".into(),
+        "--unshare-user".into(),
+        "--unshare-pid".into(),
+        "--unshare-ipc".into(),
+        "--unshare-net".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--ro-bind".into(),
+        "/usr".into(),
+        "/usr".into(),
+        "--ro-bind".into(),
+        "/bin".into(),
+        "/bin".into(),
+        "--ro-bind".into(),
+        "/lib".into(),
+        "/lib".into(),
+        "--ro-bind-try".into(),
+        "/lib64".into(),
+        "/lib64".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--clearenv".into(),
+        "--setenv".into(),
+        "PATH".into(),
+        "/usr/bin:/bin".into(),
+        "--setenv".into(),
+        "SANDBOX_SENTINEL".into(),
+        "clean-v06".into(),
+        "--".into(),
+        "/usr/bin/sh".into(),
+        "-c".into(),
+        r#"printf 'xdg=%s\ndbus=%s\nsentinel=%s\ncg=%s\n' "${XDG_RUNTIME_DIR:-UNSET}" "${DBUS_SESSION_BUS_ADDRESS:-UNSET}" "${SANDBOX_SENTINEL:-UNSET}" "$(cat /proc/self/cgroup)""#.into(),
+    ];
+    let wrapped = plane1_slice_argv(&inner_argv, &unit_ok, true);
+    let mut cmd = Command::new(&wrapped[0]);
+    cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    for key in [
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "USER",
+        "HOME",
+    ] {
+        if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            cmd.env(key, val);
+        }
+    }
+    cmd.args(&wrapped[1..]);
+    let out = cmd.output().expect("running scoped bwrap command");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "scoped bwrap failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("xdg=UNSET\n"),
+        "XDG_RUNTIME_DIR leaked into sandbox: {stdout}"
+    );
+    assert!(
+        stdout.contains("dbus=UNSET\n"),
+        "DBUS_SESSION_BUS_ADDRESS leaked into sandbox: {stdout}"
+    );
+    assert!(
+        stdout.contains("sentinel=clean-v06\n"),
+        "expected SANDBOX_SENTINEL in sandbox: {stdout}"
+    );
+    assert!(
+        stdout.contains("local-ci-land.slice") && stdout.contains(&unit_ok),
+        "expected sandboxed command inside local-ci-land.slice/{unit_ok}: {stdout}"
+    );
+    let peak_bytes: u64 = fs::read_to_string(&peak_ok_path)
+        .expect("peak-out file should be written by __scope-exec")
+        .trim()
+        .parse()
+        .expect("peak-out should contain u64 bytes");
+    assert!(
+        peak_bytes > 0,
+        "expected non-zero memory.peak, got {peak_bytes}"
+    );
+
+    // Verify __scope-exec preserves exact non-zero exit code AND still captures memory.peak.
+    let peak_fail_path = dir.path().join("peak-fail.txt");
+    let unit_fail = plane1_scope_unit_name("scope-test", 1);
+    let fail_argv: Vec<String> = vec![
+        CI_BIN.to_owned(),
+        "__scope-exec".into(),
+        "--peak-out".into(),
+        peak_fail_path.to_string_lossy().into_owned(),
+        "--".into(),
+        "/usr/bin/bwrap".into(),
+        "--unshare-user".into(),
+        "--unshare-pid".into(),
+        "--die-with-parent".into(),
+        "--ro-bind".into(),
+        "/usr".into(),
+        "/usr".into(),
+        "--ro-bind".into(),
+        "/bin".into(),
+        "/bin".into(),
+        "--ro-bind".into(),
+        "/lib".into(),
+        "/lib".into(),
+        "--ro-bind-try".into(),
+        "/lib64".into(),
+        "/lib64".into(),
+        "--clearenv".into(),
+        "--setenv".into(),
+        "PATH".into(),
+        "/usr/bin:/bin".into(),
+        "--".into(),
+        "/usr/bin/sh".into(),
+        "-c".into(),
+        "exit 42".into(),
+    ];
+    let wrapped_fail = plane1_slice_argv(&fail_argv, &unit_fail, true);
+    let mut fail_cmd = Command::new(&wrapped_fail[0]);
+    fail_cmd.env_clear().env("PATH", "/usr/bin:/bin");
+    for key in [
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "USER",
+        "HOME",
+    ] {
+        if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+            fail_cmd.env(key, val);
+        }
+    }
+    fail_cmd.args(&wrapped_fail[1..]);
+    let fail_out = fail_cmd.output().expect("running failing scoped command");
+    assert_eq!(
+        fail_out.status.code(),
+        Some(42),
+        "__scope-exec must propagate exact child exit code"
+    );
+    let fail_peak: u64 = fs::read_to_string(&peak_fail_path)
+        .expect("peak-out file should still be written on non-zero exit")
+        .trim()
+        .parse()
+        .expect("u64 peak bytes");
+    assert!(fail_peak > 0, "expected non-zero memory.peak on exit 42");
+
+    // Part B: End-to-end Plane 1 conveyor wave using real CI_BIN populates
+    // delivery_stage_spans.peak_rss_bytes > 0 and keeps XDG/DBUS out of sandbox.
+    let repo_dir = dir.path().join("acme-scope-wave");
+    init_synthetic_repo(&repo_dir);
+    let check_script = repo_dir.join("check.sh");
+    fs::write(
+        &check_script,
+        concat!(
+            "#!/usr/bin/sh\n",
+            "set -eu\n",
+            "test -z \"${XDG_RUNTIME_DIR:-}\"\n",
+            "test -z \"${DBUS_SESSION_BUS_ADDRESS:-}\"\n",
+            "test \"${LOCAL_CI_PLANE:-}\" = \"1\"\n",
+            "grep -q 'local-ci-land.slice/local-ci-wave-' /proc/self/cgroup\n",
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&check_script, fs::Permissions::from_mode(0o755)).unwrap();
+    git(&repo_dir, &["add", "check.sh"]);
+    git(&repo_dir, &["commit", "-m", "add scope check script"]);
+
+    let mut reg = make_registry("acme-scope-wave", repo_dir.clone(), false);
+    reg.repos.get_mut("acme-scope-wave").unwrap().check =
+        vec!["/usr/bin/sh".into(), "check.sh".into()];
+
+    let data_dir = dir.path().join("data");
+    let etc_dir = dir.path().join("etc");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&etc_dir).unwrap();
+    let engine = Engine::open_configured(
+        &data_dir,
+        etc_dir,
+        PathBuf::from(CI_BIN),
+        TrustMode::User,
+        reg,
+        Ed25519KeyPair::from_seed_unchecked(&[77u8; 32]).unwrap(),
+        Vec::new(),
+        None,
+        rustix::process::geteuid().as_raw(),
+        "c".repeat(64),
+    )
+    .unwrap();
+
+    let wt = dir.path().join("wt-wave");
+    git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat-scope",
+            wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt.join("change.txt"), "hello scope\n").unwrap();
+    git(&wt, &["add", "change.txt"]);
+    git(&wt, &["commit", "-m", "wave change"]);
+
+    engine
+        .land_submit(&LandSubmitArgs {
+            repo: wt.to_string_lossy().into_owned(),
+            task: Some("task-scope".into()),
+            fixes_breaker: None,
+            repair_of: None,
+            intent_json: "{}".into(),
+        })
+        .unwrap();
+    let summary = engine.process_pending_submissions().unwrap();
+    assert_eq!(
+        summary["waves_landed"].as_array().unwrap().len(),
+        1,
+        "wave should land cleanly: {summary}"
+    );
+
+    let conn = Connection::open(engine.store.path()).unwrap();
+    let peak_rss: Option<i64> = conn
+        .query_row(
+            "SELECT peak_rss_bytes FROM delivery_stage_spans WHERE repo = 'acme-scope-wave' AND stage = 'verifying' ORDER BY started_ms DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        peak_rss.is_some_and(|v| v > 0),
+        "expected delivery_stage_spans.peak_rss_bytes > 0 from cgroup memory.peak, got {peak_rss:?}"
+    );
 }

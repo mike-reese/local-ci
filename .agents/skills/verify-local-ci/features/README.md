@@ -9,7 +9,7 @@ This directory is the maintained source for verifying user-facing behavior and a
 - Place proof artifacts in a sibling directory (`${XDG_CACHE_HOME:-$HOME/.cache}/local-ci-verify/evidence-$RUN_ID`) outside the scratch tree.
 - Set `LOCAL_CI_DATA_DIR`, `LOCAL_CI_ETC_DIR`, `LOCAL_CI_SOCKET`, and `LOCAL_CI_BUILD_TARGETS_DIR` to paths inside `$SCRATCH` so concurrent runs stay isolated.
 - Seed a synthetic unrelated Git repository (`acme-widget`) with no personal or business repo identifiers.
-- Run `Doctor` (`preflight --json`, `doctor --repo acme-widget --json`, `land status --repo acme-widget --json`) and require `ok: true` against the scratch paths.
+- Run `Doctor` (`preflight --json`, `doctor --repo acme-widget --json`, `land status --repo acme-widget --json`, and `io` presence in `user@$(id -u).service/cgroup.subtree_control`) and require `ok: true` against the scratch paths.
 - Never drive the workstation daemon at `/run/local-ci.sock` or `/var/lib/local-ci`.
 
 ## Driving conventions
@@ -42,8 +42,8 @@ Keep internal implementation trivia out of the map. Name user entry points, comm
 
 ## Features
 
-- [Plane 1 conveyor and merge](./plane1-conveyor-and-merge.md) covers disjoint bare `merge-tree`, structural move safety, fail-closed conflicts, conveyor submissions, auto-supersede, cancel, pause/resume, and push events.
+- [Plane 1 conveyor and merge](./plane1-conveyor-and-merge.md) covers disjoint bare `merge-tree`, structural move safety, fail-closed conflicts, conveyor submissions, auto-supersede, cancel, pause/resume, push events, `local-ci-land.slice` transient scopes with `--expand-environment=no`, and race-free cgroup `memory.peak` capture.
 - [Plane 2 coalesced release](./plane2-coalesced-release.md) covers coalesced release lifecycle controls, release breakers, cryptographic `verify-release` gating, and `local-ci-release.slice` isolation.
-- [Worktrees and symmetric GC](./worktrees-and-symmetric-gc.md) covers paired worktree and NVMe target leases, explicit removal, terminal-lineage GC, cancel retention, dirty protection, and follow-up commit protection.
-- [Isolation and trust boundary](./isolation-and-trust-boundary.md) covers unprivileged `bwrap --unshare-net` execution, split `runner_binary_sha256` vs `verification_policy_sha256`, Ed25519 receipt verification, ref reconciliation, remote bypass probing, and break-glass rules.
-- [Anti-patterns and zero caps](./anti-patterns-and-zero-caps.md) covers repo and language agnosticism, zero static caps, `MonotoneRepairTracker` termination, and zero-amplification read queries.
+- [Worktrees and symmetric GC](./worktrees-and-symmetric-gc.md) covers paired worktree and NVMe target leases, explicit removal, terminal-lineage GC, cancel retention, dirty protection, follow-up commit protection, and `cache/targets/<repo>/` hex-64 cache-boundary separation.
+- [Isolation and trust boundary](./isolation-and-trust-boundary.md) covers unprivileged `bwrap --unshare-net` and `--clearenv` V-06 env invariance, `--expand-environment=no`, split `runner_binary_sha256` vs `verification_policy_sha256`, Ed25519 receipt verification, ref reconciliation, remote bypass probing, active `io` cgroup delegation, `workstation/policy/units.py` unit ownership, and break-glass rules.
+- [Anti-patterns and zero caps](./anti-patterns-and-zero-caps.md) covers repo and language agnosticism, zero static caps across `src/` and slice wrappers, `MonotoneRepairTracker` termination, and zero-amplification read queries.

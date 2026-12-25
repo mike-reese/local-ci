@@ -3,7 +3,7 @@ pub mod config;
 mod deploy;
 mod direct;
 pub mod engine;
-mod gc;
+pub mod gc;
 pub mod hooks;
 pub mod ipc;
 pub mod land;

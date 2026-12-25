@@ -591,7 +591,8 @@ impl StallTracker {
             }
             0
         } else {
-            now.saturating_duration_since(self.last_progress_at).as_secs()
+            now.saturating_duration_since(self.last_progress_at)
+                .as_secs()
         };
 
         if cpu_ms.is_some() || state_changed {
@@ -912,7 +913,8 @@ mod tests {
         assert!(!normal_line.contains("STALL_WARNING"));
         assert!(normal_line.contains("[local-ci watch] job=535 state=running elapsed=240s"));
         assert!(normal_line.contains("step=1/1 stage=build+test cpu=152s (+142s) mem=14.8GiB"));
-        assert!(normal_line.contains("tasks=23 active=[blood build --release, 8x blood test --release]"));
+        assert!(normal_line
+            .contains("tasks=23 active=[blood build --release, 8x blood test --release]"));
 
         // Zero CPU delta + unchanged commands -> climbs past stall threshold.
         let d2 = tracker.observe(
